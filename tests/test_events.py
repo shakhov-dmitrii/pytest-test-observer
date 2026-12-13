@@ -1,103 +1,94 @@
-"""Tests for the record_event fixture and events table flush."""
+"""Tests for the record_event fixture and event collection lifecycle."""
 
 from __future__ import annotations
 
-import json
+from pathlib import Path
 
 import pytest
+from conftest import FakeClient, read_spooled_rows
 
 from pytest_test_observer import reporter as reporter_module
-from pytest_test_observer.events import EVENTS_COLUMNS, EVENTS_SCHEMA, events_column_defs_sql
+from pytest_test_observer.events import EVENTS_COLUMNS
 
 pytestmark = pytest.mark.usefixtures("isolate_buffer_and_run_id")
 
 
-def test_events_schema_has_required_columns():
-    cols = dict(EVENTS_SCHEMA)
-    assert "run_id" in cols
-    assert "nodeid" in cols
-    assert "timestamp" in cols
-    assert "seq" in cols
-    assert "event_name" in cols
-    assert "payload" in cols
-    assert cols["payload"] == "Map(String, String)"
-    assert cols["event_name"] == "LowCardinality(String)"
-
-
-def test_events_column_defs_sql_renders_every_column():
-    sql = events_column_defs_sql()
-    for name, type_ in EVENTS_SCHEMA:
-        assert f"{name} {type_}" in sql
-
-
-def test_record_event_fixture_is_noop_when_plugin_inactive(pytester):
+def test_record_event_inactive_noop_and_strict_validation(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(
         """
+        import pytest
+
         def test_with_events(record_event):
             record_event("cache_miss", {"key": "user:42"})
-            record_event("retry", {"attempt": "2"})
-            assert True
+            record_event("\\ud800", {"k": "\\udfff"})
+            for name, payload in [(123, {}), ("bad", ["not-a-dict"]), ("bad", {1: "v"}), ("bad", {"count": 42})]:
+                with pytest.raises(TypeError):
+                    record_event(name, payload)
         """
     )
     result = pytester.runpytest_inprocess()
     result.assert_outcomes(passed=1)
 
 
-def test_record_event_raises_on_non_string_payload_value(pytester):
+def test_events_harvested_across_phases_with_snapshot_isolation(
+    pytester: pytest.Pytester, fake_clients: list[FakeClient]
+) -> None:
     pytester.makepyfile(
         """
-        def test_bad_payload(record_event):
-            record_event("step", {"count": 42, "ok": True})
-        """
-    )
-    result = pytester.runpytest_inprocess()
-    result.assert_outcomes(failed=1)
-    result.stdout.fnmatch_lines(["*TypeError*payload values must be str*"])
+        import pytest
 
+        @pytest.fixture
+        def emits(record_event):
+            record_event("setup", {"phase": "setup"})
+            yield
+            record_event("teardown", {"phase": "teardown"})
 
-def test_events_are_flushed_to_events_table(pytester, fake_clients):
-    pytester.makepyfile(
-        """
-        def test_with_events(record_event):
-            record_event("cache_miss", {"key": "user:42"})
-            record_event("retry", {"attempt": "2", "reason": "timeout"})
-            assert True
+        def test_phases(emits, record_event):
+            mutable = {"step": "1"}
+            record_event("call", mutable)
+            mutable["step"] = "mutated"
+            record_event("call", {"step": "2"})
         """
     )
     result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123", "--ch-table=t", "--custom-events=true"
+        "--ch-url=localhost:8123", "--ch-table=myresults", "--custom-events=true"
     )
     result.assert_outcomes(passed=1)
 
-    assert len(fake_clients) == 1
     client = fake_clients[0]
-
-    assert len(client.inserts) == 2
-    table, data, column_names = client.inserts[1]
-    assert table == "t_events"
-    assert column_names == list(EVENTS_COLUMNS)
-    assert len(data) == 2
-
-    seq_idx = column_names.index("seq")
-    name_idx = column_names.index("event_name")
-    payload_idx = column_names.index("payload")
-    nodeid_idx = column_names.index("nodeid")
-
-    rows_by_seq = {row[seq_idx]: row for row in data}
-    assert rows_by_seq[0][name_idx] == "cache_miss"
-    assert rows_by_seq[0][payload_idx] == {"key": "user:42"}
-    assert rows_by_seq[1][name_idx] == "retry"
-    assert rows_by_seq[1][payload_idx] == {"attempt": "2", "reason": "timeout"}
-
-    nodeid = rows_by_seq[0][nodeid_idx]
-    assert "test_with_events" in nodeid
-    assert rows_by_seq[0][column_names.index("run_id")] == "test-run-1"
+    assert any("CREATE TABLE IF NOT EXISTS myresults_events_v2" in c for c in client.commands)
+    event_inserts = [
+        (data, cols) for table, data, cols in client.inserts if table == "myresults_events_v2"
+    ]
+    assert len(event_inserts) == 1
+    data, cols = event_inserts[0]
+    assert cols == list(EVENTS_COLUMNS)
+    events = sorted((dict(zip(cols, row, strict=True)) for row in data), key=lambda r: r["seq"])
+    assert [(e["event_name"], e["seq"], e["attempt"], e["payload"]) for e in events] == [
+        ("setup", 0, 0, {"phase": "setup"}),
+        ("call", 1, 0, {"step": "1"}),
+        ("call", 2, 0, {"step": "2"}),
+        ("teardown", 3, 0, {"phase": "teardown"}),
+    ]
+    assert all(e["run_id"] == "test-run-1" and "test_phases" in e["nodeid"] for e in events)
 
 
-def test_events_sent_for_failed_test(pytester, fake_clients):
+def test_events_preserved_on_setup_and_call_failures(
+    pytester: pytest.Pytester, fake_clients: list[FakeClient]
+) -> None:
     pytester.makepyfile(
         """
-        def test_fail(record_event):
+        import pytest
+
+        @pytest.fixture
+        def broken_fixture(record_event):
+            record_event("setup_before_boom", {"ok": "1"})
+            raise RuntimeError("fixture boom")
+
+        def test_setup_boom(broken_fixture):
+            pass
+
+        def test_call_fail(record_event):
             record_event("before_assert", {"value": "42"})
             assert False
         """
@@ -105,23 +96,78 @@ def test_events_sent_for_failed_test(pytester, fake_clients):
     result = pytester.runpytest_inprocess(
         "--ch-url=localhost:8123", "--ch-table=t", "--custom-events=true"
     )
-    result.assert_outcomes(failed=1)
+    result.assert_outcomes(failed=1, errors=1)
 
-    assert len(fake_clients) == 1
-    client = fake_clients[0]
-    assert len(client.inserts) == 2
-    _, data, column_names = client.inserts[1]
-    assert len(data) == 1
-    assert data[0][column_names.index("event_name")] == "before_assert"
+    events = [
+        dict(zip(cols, row, strict=True))
+        for table, rows, cols in fake_clients[0].inserts
+        if table == "t_events_v2"
+        for row in rows
+    ]
+    assert {e["event_name"] for e in events} == {"setup_before_boom", "before_assert"}
 
 
-def test_multiple_calls_with_same_event_name(pytester, fake_clients):
+@pytest.mark.parametrize("source", ["default", "cli", "env"])
+def test_custom_events_disabled_skips_event_inserts(
+    pytester: pytest.Pytester,
+    fake_clients: list[FakeClient],
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    if source in ("cli", "env"):
+        # Enable in INI first so CLI/env "false" genuinely overrides an enabled setting.
+        pytester.makeini("[pytest]\ncustom_events = true\n")
+    if source == "env":
+        monkeypatch.setenv("PYTEST_OBSERVER_CUSTOM_EVENTS", "false")
     pytester.makepyfile(
         """
-        def test_multi(record_event):
-            record_event("step", {"n": "1"})
-            record_event("step", {"n": "2"})
-            record_event("step", {"n": "3"})
+        def test_ignored(record_event):
+            record_event("ignored", {"k": "v"})
+        """
+    )
+    args = ["--ch-url=localhost:8123", "--ch-table=t"]
+    if source == "cli":
+        args.append("--custom-events=false")
+    result = pytester.runpytest_inprocess(*args)
+    result.assert_outcomes(passed=1)
+    assert [table for table, _, _ in fake_clients[0].inserts] == ["t_v2"]
+
+
+def test_events_buffered_to_disk_when_clickhouse_down(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, isolate_buffer_and_run_id: Path
+) -> None:
+    monkeypatch.setattr(
+        reporter_module.clickhouse_connect,
+        "get_client",
+        lambda **kw: (_ for _ in ()).throw(ConnectionError("clickhouse down")),
+    )
+    pytester.makepyfile(
+        """
+        def test_a(record_event):
+            record_event("hit", {"cache": "yes"})
+        """
+    )
+    result = pytester.runpytest_inprocess("--ch-url=localhost:8123", "--custom-events=true")
+    assert result.ret == 0
+
+    spool = isolate_buffer_and_run_id / "pytest-test-observer"
+    results = read_spooled_rows(spool, "results")
+    events = read_spooled_rows(spool, "events")
+    assert len(results) == 3
+    assert len(events) == 1
+    assert events[0]["event_name"] == "hit"
+    assert events[0]["payload"] == {"cache": "yes"}
+    assert events[0]["run_id"] == "test-run-1"
+    assert events[0]["record_id"] not in {r["record_id"] for r in results}
+
+
+def test_events_sanitize_surrogates(
+    pytester: pytest.Pytester, fake_clients: list[FakeClient]
+) -> None:
+    pytester.makepyfile(
+        """
+        def test_surrogates(record_event):
+            record_event("ev_\\ud800", {"k_\\ud800": "v_\\udfff"})
         """
     )
     result = pytester.runpytest_inprocess(
@@ -129,92 +175,12 @@ def test_multiple_calls_with_same_event_name(pytester, fake_clients):
     )
     result.assert_outcomes(passed=1)
 
-    _, data, column_names = fake_clients[0].inserts[1]
-    assert len(data) == 3
-    seq_idx = column_names.index("seq")
-    payload_idx = column_names.index("payload")
-    by_seq = sorted(data, key=lambda r: r[seq_idx])
-    assert [r[payload_idx]["n"] for r in by_seq] == ["1", "2", "3"]
-
-
-def test_no_events_does_not_create_events_client(pytester, fake_clients):
-    pytester.makepyfile("def test_plain(): assert True")
-    result = pytester.runpytest_inprocess("--ch-url=localhost:8123", "--ch-table=t")
-    result.assert_outcomes(passed=1)
-
-    assert len(fake_clients) == 1
-    assert len(fake_clients[0].inserts) == 1
-
-
-def test_custom_events_disabled_ignores_recorded_events(pytester, fake_clients):
-    pytester.makepyfile(
-        """
-        def test_with_events(record_event):
-            record_event("should_be_ignored", {"k": "v"})
-        """
-    )
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123",
-        "--ch-table=t",
-        "--custom-events=false",
-    )
-    result.assert_outcomes(passed=1)
-    assert len(fake_clients) == 1
-    assert len(fake_clients[0].inserts) == 1
-
-
-def test_custom_events_disabled_via_env(pytester, fake_clients, monkeypatch):
-    monkeypatch.setenv("PYTEST_OBSERVER_CUSTOM_EVENTS", "false")
-    pytester.makepyfile(
-        """
-        def test_with_events(record_event):
-            record_event("should_be_ignored", {"k": "v"})
-        """
-    )
-    result = pytester.runpytest_inprocess("--ch-url=localhost:8123", "--ch-table=t")
-    result.assert_outcomes(passed=1)
-
-    assert len(fake_clients) == 1
-
-
-def test_events_buffered_to_disk_when_ch_down(pytester, monkeypatch, tmp_path):
-    def boom_factory(**kwargs):
-        raise ConnectionError("clickhouse down")
-
-    monkeypatch.setattr(reporter_module.clickhouse_connect, "get_client", boom_factory)
-
-    pytester.makepyfile(
-        """
-        def test_a(record_event):
-            record_event("hit", {"cache": "yes"})
-            assert True
-        """
-    )
-    result = pytester.runpytest_inprocess("--ch-url=localhost:8123", "--custom-events=true")
-    assert result.ret == 0
-
-    events_path = tmp_path / "cache" / "pytest-test-observer" / "test-run-1_events.jsonl"
-    assert events_path.exists(), f"expected events buffer at {events_path}"
-
-    lines = events_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1
-    ev = json.loads(lines[0])
-    assert ev["event_name"] == "hit"
-    assert ev["payload"] == {"cache": "yes"}
-    assert ev["run_id"] == "test-run-1"
-
-
-def test_events_table_created_with_correct_name(pytester, fake_clients):
-    pytester.makepyfile(
-        """
-        def test_x(record_event):
-            record_event("ping", {})
-        """
-    )
-    pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123", "--ch-table=myresults", "--custom-events=true"
-    )
-
-    client = fake_clients[0]
-    create_cmds = [c for c in client.commands if "CREATE TABLE" in c]
-    assert any("myresults_events" in c for c in create_cmds)
+    events = [
+        dict(zip(cols, row, strict=True))
+        for table, rows, cols in fake_clients[0].inserts
+        if table == "t_events_v2"
+        for row in rows
+    ]
+    assert len(events) == 1
+    assert events[0]["event_name"] == "ev_?"
+    assert events[0]["payload"] == {"k_?": "v_?"}

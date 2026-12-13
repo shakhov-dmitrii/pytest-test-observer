@@ -1,6 +1,6 @@
 {
   "uid": "pytest-test-observer-test-detail",
-  "title": "pytest-test-observer \u2014 Test detail",
+  "title": "pytest-test-observer — Test detail",
   "tags": [
     "pytest",
     "test-observer",
@@ -8,7 +8,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 3,
   "refresh": "30s",
   "time": {
     "from": "now-30d",
@@ -20,7 +20,17 @@
       "tooltip": "Back to the pytest-test-observer overview dashboard",
       "icon": "dashboard",
       "type": "link",
-      "url": "/d/pytest-test-observer-overview?var-table=${table}&var-feature=${feature}&var-story=${story}",
+      "url": "/d/pytest-test-observer-overview?var-db=${db}&var-table=${table}&var-feature=${feature}&var-story=${story}",
+      "targetBlank": false,
+      "keepTime": true,
+      "includeVars": false
+    },
+    {
+      "title": "Failure analysis",
+      "tooltip": "Open the pytest-test-observer failure analysis dashboard",
+      "icon": "dashboard",
+      "type": "link",
+      "url": "/d/pytest-test-observer-failure-analysis?var-db=${db}&var-table=${table}&var-feature=${feature}&var-story=${story}",
       "targetBlank": false,
       "keepTime": true,
       "includeVars": false
@@ -29,6 +39,24 @@
   "templating": {
     "list": [
       {
+        "name": "db",
+        "label": "Database",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-pytest-observer"
+        },
+        "query": "SELECT name FROM system.databases WHERE match(name, '^[A-Za-z_][A-Za-z0-9_]*$') ORDER BY name",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": false,
+        "multi": false,
+        "current": {
+          "value": "default",
+          "text": "default"
+        }
+      },
+      {
         "name": "table",
         "label": "Table",
         "type": "query",
@@ -36,7 +64,7 @@
           "type": "grafana-clickhouse-datasource",
           "uid": "clickhouse-pytest-observer"
         },
-        "query": "SELECT t.name FROM system.tables t INNER JOIN system.columns c ON t.database = c.database AND t.name = c.table WHERE t.database = 'default' AND c.name = 'nodeid' AND t.name NOT LIKE '%_events' GROUP BY t.name ORDER BY t.name",
+        "query": "SELECT substring(t.name, 1, length(t.name) - 8) FROM system.tables t INNER JOIN system.columns c ON t.database = c.database AND t.name = c.table WHERE t.database = ${db:singlequote} AND t.engine = 'View' AND c.name = 'when_phase' AND endsWith(t.name, '_current') AND match(t.name, '^[A-Za-z_][A-Za-z0-9_]*$') GROUP BY t.name ORDER BY t.name",
         "refresh": 2,
         "sort": 1,
         "current": {}
@@ -50,7 +78,7 @@
           "type": "grafana-clickhouse-datasource",
           "uid": "clickhouse-pytest-observer"
         },
-        "query": "SELECT 'all' AS feature UNION ALL SELECT DISTINCT arrayJoin(allure_labels['feature']) AS feature FROM default.${table}",
+        "query": "SELECT 'all' AS __value, 'all' AS __text UNION ALL SELECT DISTINCT hex(label) AS __value, label AS __text FROM (SELECT arrayJoin(allure_labels['feature']) AS label FROM ${db}.${table}_current WHERE $__timeFilter(timestamp))",
         "refresh": 2,
         "sort": 1,
         "current": {
@@ -67,7 +95,7 @@
           "type": "grafana-clickhouse-datasource",
           "uid": "clickhouse-pytest-observer"
         },
-        "query": "SELECT 'all' AS story UNION ALL SELECT DISTINCT arrayJoin(allure_labels['story']) AS story FROM default.${table} WHERE (${feature:singlequote} = 'all' OR has(allure_labels['feature'], ${feature:singlequote}))",
+        "query": "SELECT 'all' AS __value, 'all' AS __text UNION ALL SELECT DISTINCT hex(label) AS __value, label AS __text FROM (SELECT arrayJoin(allure_labels['story']) AS label FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))))",
         "refresh": 2,
         "sort": 1,
         "current": {
@@ -84,7 +112,7 @@
           "type": "grafana-clickhouse-datasource",
           "uid": "clickhouse-pytest-observer"
         },
-        "query": "SELECT DISTINCT nodeid FROM default.${table} WHERE (${feature:singlequote} = 'all' OR has(allure_labels['feature'], ${feature:singlequote})) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], ${story:singlequote})) ORDER BY nodeid",
+        "query": "SELECT DISTINCT hex(nodeid) AS __value, nodeid AS __text FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) ORDER BY nodeid",
         "refresh": 2,
         "sort": 1,
         "current": {}
@@ -95,7 +123,7 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Total recorded outcomes",
+      "title": "Tests (final outcomes)",
       "gridPos": {
         "x": 0,
         "y": 0,
@@ -145,7 +173,7 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT count() AS outcomes FROM default.${table} WHERE nodeid = ${nodeid:singlequote} AND $__timeFilter(timestamp)"
+          "rawSql": "SELECT uniqExact(tuple(run_id, nodeid, execution_id)) AS outcomes FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp)"
         }
       ]
     },
@@ -202,7 +230,7 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT countDistinct(run_id) AS runs FROM default.${table} WHERE nodeid = ${nodeid:singlequote} AND $__timeFilter(timestamp)"
+          "rawSql": "SELECT countDistinct(run_id) AS runs FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp)"
         }
       ]
     },
@@ -271,9 +299,10 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT countIf(status IN ('passed', 'skipped')) / count() * 100 AS pass_rate FROM default.${table} WHERE nodeid = ${nodeid:singlequote} AND $__timeFilter(timestamp)"
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, sumIf(duration, report_kind != 'subtest') AS attempt_duration, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_message, anyIf(ci_provider, ci_provider != '') AS attempt_ci_provider, anyIf(ci_run_id, ci_run_id != '') AS attempt_ci_run_id, anyIf(git_branch, git_branch != '') AS attempt_git_branch, anyIf(git_commit, git_commit != '') AS attempt_git_commit, anyIf(worker_id, worker_id != '') AS attempt_worker_id FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp) GROUP BY run_id, nodeid, execution_id, attempt), tests AS (SELECT run_id, nodeid, execution_id, argMax(attempt_ts, attempt) AS timestamp, argMax(attempt_duration, attempt) AS duration, argMax(attempt_status, attempt) AS status, anyIf(attempt_git_branch, attempt_git_branch != '') AS git_branch FROM attempts GROUP BY run_id, nodeid, execution_id) SELECT countIf(status IN ('passed', 'xpass')) / nullIf(countIf(status IN ('passed', 'xpass', 'failed', 'broken')), 0) * 100 AS pass_rate FROM tests"
         }
-      ]
+      ],
+      "description": "Final passed + xpass tests / (final passed + xpass + failed + broken tests) over the whole selected range. Skipped, xfail, and unknown tests are excluded. Each test counts once per run; retries do not inflate the denominator."
     },
     {
       "id": 5,
@@ -338,14 +367,15 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT quantileExact(0.5)(duration) AS p50 FROM default.${table} WHERE nodeid = ${nodeid:singlequote} AND status = 'passed' AND $__timeFilter(timestamp)"
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, sumIf(duration, report_kind != 'subtest') AS attempt_duration, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_message, anyIf(ci_provider, ci_provider != '') AS attempt_ci_provider, anyIf(ci_run_id, ci_run_id != '') AS attempt_ci_run_id, anyIf(git_branch, git_branch != '') AS attempt_git_branch, anyIf(git_commit, git_commit != '') AS attempt_git_commit, anyIf(worker_id, worker_id != '') AS attempt_worker_id FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp) GROUP BY run_id, nodeid, execution_id, attempt), tests AS (SELECT run_id, nodeid, execution_id, argMax(attempt_ts, attempt) AS timestamp, argMax(attempt_duration, attempt) AS duration, argMax(attempt_status, attempt) AS status, anyIf(attempt_git_branch, attempt_git_branch != '') AS git_branch FROM attempts GROUP BY run_id, nodeid, execution_id) SELECT quantileExactOrNull(0.5)(duration) AS p50 FROM tests WHERE status = 'passed'"
         }
-      ]
+      ],
+      "description": "Duration sums setup, call and teardown in the final passing attempt, including fixture work."
     },
     {
       "id": 6,
       "type": "barchart",
-      "title": "Outcomes per run (stacked)",
+      "title": "Attempt outcomes per run (stacked)",
       "gridPos": {
         "x": 0,
         "y": 4,
@@ -457,6 +487,36 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "xfail"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "xpass"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "light-green"
+                }
+              }
+            ]
           }
         ]
       },
@@ -470,9 +530,10 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT min(timestamp) AS time, countIf(status='passed') AS passed, countIf(status='failed') AS failed, countIf(status='broken') AS broken, countIf(status='skipped') AS skipped, countIf(status='unknown') AS unknown FROM default.${table} WHERE nodeid = ${nodeid:singlequote} AND $__timeFilter(timestamp) GROUP BY run_id ORDER BY time"
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, sumIf(duration, report_kind != 'subtest') AS attempt_duration, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_message, anyIf(ci_provider, ci_provider != '') AS attempt_ci_provider, anyIf(ci_run_id, ci_run_id != '') AS attempt_ci_run_id, anyIf(git_branch, git_branch != '') AS attempt_git_branch, anyIf(git_commit, git_commit != '') AS attempt_git_commit, anyIf(worker_id, worker_id != '') AS attempt_worker_id FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp) GROUP BY run_id, nodeid, execution_id, attempt) SELECT min(attempt_ts) AS time, countIf(attempt_status='passed') AS passed, countIf(attempt_status='failed') AS failed, countIf(attempt_status='broken') AS broken, countIf(attempt_status='skipped') AS skipped, countIf(attempt_status='xfail') AS xfail, countIf(attempt_status='xpass') AS xpass, countIf(attempt_status='unknown') AS unknown FROM attempts GROUP BY run_id ORDER BY time"
         }
-      ]
+      ],
+      "description": "One outcome per attempt, with failures in any phase taking precedence over a passed call."
     },
     {
       "id": 7,
@@ -525,14 +586,15 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "SELECT timestamp AS time, duration FROM default.${table} WHERE nodeid = ${nodeid:singlequote} AND status = 'passed' AND $__timeFilter(timestamp) ORDER BY time"
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, sumIf(duration, report_kind != 'subtest') AS attempt_duration, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_message, anyIf(ci_provider, ci_provider != '') AS attempt_ci_provider, anyIf(ci_run_id, ci_run_id != '') AS attempt_ci_run_id, anyIf(git_branch, git_branch != '') AS attempt_git_branch, anyIf(git_commit, git_commit != '') AS attempt_git_commit, anyIf(worker_id, worker_id != '') AS attempt_worker_id FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp) GROUP BY run_id, nodeid, execution_id, attempt), tests AS (SELECT run_id, nodeid, execution_id, argMax(attempt_ts, attempt) AS timestamp, argMax(attempt_duration, attempt) AS duration, argMax(attempt_status, attempt) AS status, anyIf(attempt_git_branch, attempt_git_branch != '') AS git_branch FROM attempts GROUP BY run_id, nodeid, execution_id) SELECT timestamp AS time, duration FROM tests WHERE status = 'passed' ORDER BY time"
         }
-      ]
+      ],
+      "description": "Duration sums setup, call and teardown in the final passing attempt, including fixture work."
     },
     {
       "id": 8,
       "type": "table",
-      "title": "Recent runs (most recent first)",
+      "title": "Recent attempts (most recent first)",
       "gridPos": {
         "x": 0,
         "y": 13,
@@ -621,6 +683,18 @@
                       "skipped": {
                         "color": "blue",
                         "index": 3
+                      },
+                      "xfail": {
+                        "color": "yellow",
+                        "index": 4
+                      },
+                      "xpass": {
+                        "color": "light-green",
+                        "index": 5
+                      },
+                      "unknown": {
+                        "color": "purple",
+                        "index": 6
                       }
                     }
                   }
@@ -640,15 +714,16 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT timestamp AS time, status, when_phase, duration, if(ci_provider = 'local' OR ci_run_id = '', 'local', concat(ci_provider, ' #', ci_run_id)) AS pipeline, if(git_branch = '', '\u2014', git_branch) AS branch, substring(git_commit, 1, 8) AS commit, worker_id FROM default.${table} WHERE nodeid = ${nodeid:singlequote} AND $__timeFilter(timestamp) ORDER BY time DESC LIMIT 100"
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, sumIf(duration, report_kind != 'subtest') AS attempt_duration, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_message, anyIf(ci_provider, ci_provider != '') AS attempt_ci_provider, anyIf(ci_run_id, ci_run_id != '') AS attempt_ci_run_id, anyIf(git_branch, git_branch != '') AS attempt_git_branch, anyIf(git_commit, git_commit != '') AS attempt_git_commit, anyIf(worker_id, worker_id != '') AS attempt_worker_id FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp) GROUP BY run_id, nodeid, execution_id, attempt) SELECT attempt_ts AS time, attempt_status AS status, attempt, attempt_duration AS duration, error_type, error_message, if(attempt_ci_provider = 'local' OR attempt_ci_run_id = '', 'local', concat(attempt_ci_provider, ' #', attempt_ci_run_id)) AS pipeline, if(attempt_git_branch = '', '—', attempt_git_branch) AS branch, substring(attempt_git_commit, 1, 8) AS commit, attempt_worker_id AS worker_id FROM attempts ORDER BY time DESC, attempt DESC LIMIT 100"
         }
-      ]
+      ],
+      "description": "One row per attempt, aggregating setup, call and teardown; any failing phase makes the attempt fail."
     },
     {
       "id": 10,
       "type": "table",
       "title": "Failure by branch",
-      "description": "Pass rate and failure count split by git branch. Helps distinguish between 'main is broken' and 'only feature branches fail'.",
+      "description": "Failure count and failure rate split by git branch. Helps distinguish between 'main is broken' and 'only feature branches fail'.",
       "gridPos": {
         "x": 0,
         "y": 24,
@@ -764,7 +839,7 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT if(git_branch = '', '(local / unknown)', git_branch) AS branch, count() AS runs, countIf(status IN ('failed', 'broken')) AS failures, round(countIf(status IN ('failed', 'broken')) / count() * 100, 1) AS failure_rate_pct FROM default.${table} WHERE nodeid = ${nodeid:singlequote} AND when_phase = 'call' AND $__timeFilter(timestamp) GROUP BY branch ORDER BY failures DESC, runs DESC LIMIT 20"
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, sumIf(duration, report_kind != 'subtest') AS attempt_duration, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed', 'xfail', 'xpass')) AS error_message, anyIf(ci_provider, ci_provider != '') AS attempt_ci_provider, anyIf(ci_run_id, ci_run_id != '') AS attempt_ci_run_id, anyIf(git_branch, git_branch != '') AS attempt_git_branch, anyIf(git_commit, git_commit != '') AS attempt_git_commit, anyIf(worker_id, worker_id != '') AS attempt_worker_id FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp) GROUP BY run_id, nodeid, execution_id, attempt), tests AS (SELECT run_id, nodeid, execution_id, argMax(attempt_ts, attempt) AS timestamp, argMax(attempt_duration, attempt) AS duration, argMax(attempt_status, attempt) AS status, anyIf(attempt_git_branch, attempt_git_branch != '') AS git_branch FROM attempts GROUP BY run_id, nodeid, execution_id) SELECT if(git_branch = '', '(local / unknown)', git_branch) AS branch, count() AS runs, countIf(status IN ('failed', 'broken')) AS failures, round(countIf(status IN ('failed', 'broken')) / nullIf(countIf(status IN ('passed', 'xpass', 'failed', 'broken')), 0) * 100, 1) AS failure_rate_pct FROM tests GROUP BY branch ORDER BY failures DESC, runs DESC LIMIT 20"
         }
       ]
     },
@@ -772,7 +847,7 @@
       "id": 11,
       "type": "table",
       "title": "Events for this test",
-      "description": "Events recorded via record_event() for the selected test, sourced from the companion {table}_events table. Ordered newest-run first, then by call sequence within a run. If this panel shows an error the events table has not been created yet \u2014 run a test that calls record_event() first.",
+      "description": "Custom events from setup, call and teardown, tagged with their attempt and sequence. An empty panel means no matching events were recorded.",
       "gridPos": {
         "x": 0,
         "y": 32,
@@ -892,6 +967,18 @@
                       "skipped": {
                         "color": "blue",
                         "index": 3
+                      },
+                      "xfail": {
+                        "color": "yellow",
+                        "index": 4
+                      },
+                      "xpass": {
+                        "color": "light-green",
+                        "index": 5
+                      },
+                      "unknown": {
+                        "color": "purple",
+                        "index": 6
                       }
                     }
                   }
@@ -911,7 +998,7 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT e.timestamp AS time, e.run_id, e.seq, e.event_name, toString(e.payload) AS payload, r.status AS test_status FROM default.${table}_events e LEFT JOIN (SELECT run_id, nodeid, argMax(status, timestamp) AS status FROM default.${table} WHERE when_phase = 'call' AND nodeid = ${nodeid:singlequote} GROUP BY run_id, nodeid) r ON e.run_id = r.run_id AND e.nodeid = r.nodeid WHERE $__timeFilter(e.timestamp) AND e.nodeid = ${nodeid:singlequote} ORDER BY e.timestamp DESC, e.seq ASC LIMIT 200"
+          "rawSql": "SELECT e.timestamp AS time, e.run_id, e.attempt, e.seq, e.event_name, toString(e.payload) AS payload, r.attempt_status AS test_status FROM ${db}.${table}_events_current e LEFT JOIN (SELECT run_id, nodeid, execution_id, attempt, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status FROM ${db}.${table}_current WHERE nodeid = unhex(${nodeid:singlequote}) AND $__timeFilter(timestamp) GROUP BY run_id, nodeid, execution_id, attempt) AS r ON e.run_id = r.run_id AND e.nodeid = r.nodeid AND e.execution_id = r.execution_id AND e.attempt = r.attempt WHERE $__timeFilter(e.timestamp) AND e.nodeid = unhex(${nodeid:singlequote}) ORDER BY e.timestamp DESC, e.attempt DESC, e.seq DESC LIMIT 200"
         }
       ]
     }

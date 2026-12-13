@@ -10,6 +10,8 @@ class TestStatus(str, Enum):
     FAILED = "failed"
     BROKEN = "broken"
     SKIPPED = "skipped"
+    XFAIL = "xfail"
+    XPASS = "xpass"
     RERUN = "rerun"
     UNKNOWN = "unknown"
 

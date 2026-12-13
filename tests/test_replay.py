@@ -1,315 +1,351 @@
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock
+
 import pytest
 
-from pytest_test_observer import replay
-from pytest_test_observer.events import EVENTS_COLUMN_DEFAULTS, EVENTS_COLUMNS
-from pytest_test_observer.schema import COLUMN_DEFAULTS, COLUMNS
+from pytest_test_observer import buffer, replay
 
-# All replay tests want XDG_CACHE_HOME pinned to tmp_path.
-pytestmark = pytest.mark.usefixtures("xdg_cache_home")
+DEST = {"endpoint": "http://localhost:8123", "db": "default", "table": "pytest_results"}
 
 
-def test_parse_jsonl_text_round_trips_rows():
-    text = '{"run_id": "r1", "nodeid": "t1"}\n{"run_id": "r1", "nodeid": "t2"}\n'
-    rows, skipped = replay.parse_jsonl_text(text, COLUMN_DEFAULTS)
-    assert skipped == 0
-    assert len(rows) == 2
-    assert rows[0]["nodeid"] == "t1"
-    assert rows[1]["nodeid"] == "t2"
+def _row(nodeid: str = "test_a.py::test_ok") -> dict:
+    return {
+        "run_id": "run-1",
+        "nodeid": nodeid,
+        "timestamp": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "status": "passed",
+        "when_phase": "call",
+        "duration": 0.1,
+    }
 
 
-def test_parse_jsonl_text_fills_missing_columns_with_defaults():
-    text = '{"nodeid": "old-style-row"}\n'
-    rows, _ = replay.parse_jsonl_text(text, COLUMN_DEFAULTS)
-    assert len(rows) == 1
-    row = rows[0]
-    for col in COLUMNS:
-        assert col in row
-    assert row["duration"] == 0.0
-    assert row["started_at"] == 0
-    assert row["markers"] == []
-    assert row["allure_labels"] == {}
-
-
-def test_parse_jsonl_text_skips_malformed_lines(recwarn):
-    text = '{"nodeid": "good"}\nnot json at all\n\n{"nodeid": "also-good"}\n'
-    rows, skipped = replay.parse_jsonl_text(text, COLUMN_DEFAULTS)
-    assert len(rows) == 2
-    assert skipped == 1
-    assert any("not valid JSON" in str(w.message) for w in recwarn)
-
-
-def test_parse_jsonl_text_skips_non_object_top_level(recwarn):
-    text = '[1, 2, 3]\n{"nodeid": "ok"}\n'
-    rows, skipped = replay.parse_jsonl_text(text, COLUMN_DEFAULTS)
-    assert len(rows) == 1
-    assert skipped == 1
-    assert any("not a JSON object" in str(w.message) for w in recwarn)
-
-
-def test_find_buffer_files_scans_default_dir_when_no_paths(tmp_path):
-    buf = tmp_path / "pytest-test-observer"
-    buf.mkdir()
-    (buf / "run-a.jsonl").write_text("{}\n")
-    (buf / "run-b.jsonl").write_text("{}\n")
-    (buf / "ignored.txt").write_text("not jsonl")
-
-    found = replay.find_buffer_files([])
-    assert {p.name for p in found} == {"run-a.jsonl", "run-b.jsonl"}
-
-
-def test_find_buffer_files_expands_directories(tmp_path):
-    sub = tmp_path / "buffers"
-    sub.mkdir()
-    (sub / "a.jsonl").write_text("{}")
-    (sub / "b.jsonl").write_text("{}")
-    found = replay.find_buffer_files([sub])
-    assert sorted(p.name for p in found) == ["a.jsonl", "b.jsonl"]
-
-
-def test_find_buffer_files_accepts_explicit_files(tmp_path):
-    f = tmp_path / "explicit.jsonl"
-    f.write_text("{}")
-    found = replay.find_buffer_files([f])
-    assert found == [f]
-
-
-def test_find_buffer_files_warns_on_missing_path(tmp_path, recwarn):
-    found = replay.find_buffer_files([tmp_path / "does-not-exist.jsonl"])
-    assert found == []
-    assert any("no such file" in str(w.message) for w in recwarn)
-
-
-class _SuccessfulReporter:
-    def __init__(self, ok: bool = True):
+class _FakeReporter:
+    def __init__(
+        self, *, url="http://localhost:8123", db="default", table="pytest_results", ok=True
+    ):
+        self.url = url
+        self.db = db
+        self.table = table
         self.ok = ok
-        self.calls: list = []
-        self.event_calls: list = []
+        self.flushed_results: list[list[dict]] = []
+        self.flushed_events: list[list[dict]] = []
 
     def flush(self, rows, run_id, *, buffer_on_failure=True):
-        self.calls.append((list(rows), run_id, buffer_on_failure))
+        assert buffer_on_failure is False
+        self.flushed_results.append(rows)
         return self.ok
 
     def flush_events(self, rows, run_id, *, buffer_on_failure=True):
-        self.event_calls.append((list(rows), run_id, buffer_on_failure))
+        assert buffer_on_failure is False
+        self.flushed_events.append(rows)
         return self.ok
 
-
-def test_replay_file_deletes_buffer_on_successful_flush(tmp_path):
-    f = tmp_path / "run-1.jsonl"
-    f.write_text('{"nodeid": "t1"}\n{"nodeid": "t2"}\n')
-    reporter = _SuccessfulReporter(ok=True)
-
-    rows, skipped, ok = replay.replay_file(reporter, f, keep=False)
-
-    assert rows == 2
-    assert skipped == 0
-    assert ok is True
-    assert not f.exists()
-    assert len(reporter.calls) == 1
-    flushed_rows, run_id, buffer_on_failure = reporter.calls[0]
-    assert run_id == "run-1"
-    assert buffer_on_failure is False
-    assert {r["nodeid"] for r in flushed_rows} == {"t1", "t2"}
+    def close(self):
+        pass
 
 
-def test_replay_file_keep_flag_preserves_buffer(tmp_path):
-    f = tmp_path / "run-keep.jsonl"
-    f.write_text('{"nodeid": "t1"}\n')
-    reporter = _SuccessfulReporter(ok=True)
+def test_replay_v1_batch_deletes_on_success_and_keeps_on_keep(tmp_path: Path) -> None:
+    path = buffer.write_batch(
+        [_row()], "run-1", kind="results", destination=DEST, directory=tmp_path
+    )
+    rep = _FakeReporter()
 
-    rows, _, ok = replay.replay_file(reporter, f, keep=True)
-    assert rows == 1
-    assert ok is True
-    assert f.exists()
+    count, skipped, ok = replay.replay_file(rep, path, keep=True)
+    assert (count, skipped, ok) == (1, 0, True)
+    assert path.exists()
 
-
-def test_replay_file_returns_false_when_flush_fails(tmp_path):
-    f = tmp_path / "run-fail.jsonl"
-    f.write_text('{"nodeid": "t1"}\n')
-    reporter = _SuccessfulReporter(ok=False)
-
-    rows, _, ok = replay.replay_file(reporter, f, keep=False)
-    assert rows == 1
-    assert ok is False
-    assert f.exists()
+    count, skipped, ok = replay.replay_file(rep, path, keep=False)
+    assert (count, skipped, ok) == (1, 0, True)
+    assert not path.exists()
 
 
-def test_replay_passes_buffer_on_failure_false_to_reporter(tmp_path):
-    f = tmp_path / "run-1.jsonl"
-    f.write_text('{"nodeid": "t"}\n')
-    events_f = tmp_path / "run-2_events.jsonl"
-    events_f.write_text('{"event_name": "e"}\n')
+def test_replay_v1_events_batch(tmp_path: Path) -> None:
+    ev = {
+        "run_id": "run-1",
+        "nodeid": "test_a.py::test_ok",
+        "timestamp": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "seq": 0,
+        "event_name": "step",
+        "payload": {"k": "v"},
+    }
+    path = buffer.write_batch([ev], "run-1", kind="events", destination=DEST, directory=tmp_path)
+    rep = _FakeReporter()
 
-    reporter = _SuccessfulReporter(ok=False)
-    replay.replay_file(reporter, f, keep=True)
-    replay.replay_file(reporter, events_f, keep=True)
-
-    assert reporter.calls[0][2] is False  # buffer_on_failure
-    assert reporter.event_calls[0][2] is False
-
-
-def test_replay_file_empty_returns_no_op(tmp_path):
-    f = tmp_path / "empty.jsonl"
-    f.write_text("")
-    reporter = _SuccessfulReporter(ok=True)
-
-    rows, skipped, ok = replay.replay_file(reporter, f, keep=False)
-    assert rows == 0
-    assert skipped == 0
-    assert ok is True
-    assert reporter.calls == []
+    count, skipped, ok = replay.replay_file(rep, path)
+    assert (count, skipped, ok) == (1, 0, True)
+    assert len(rep.flushed_events) == 1
+    assert not path.exists()
 
 
-def test_main_dry_run_lists_without_calling_reporter(tmp_path, capsys, monkeypatch):
-    buf = tmp_path / "pytest-test-observer"
-    buf.mkdir()
-    (buf / "run-x.jsonl").write_text('{"nodeid": "t"}\n')
+def test_replay_rejects_destination_mismatch_unless_overridden(tmp_path: Path) -> None:
+    path = buffer.write_batch(
+        [_row()], "run-1", kind="results", destination=DEST, directory=tmp_path
+    )
+    rep = _FakeReporter(table="other_table")
 
-    called = []
+    assert replay.replay_file(rep, path) == (0, 0, False)
+    assert path.exists()
 
-    class Boom:
-        def __init__(self, *a, **kw):
-            called.append("constructed")
-            raise RuntimeError("should not be reached")
-
-    monkeypatch.setattr(replay, "ClickHouseReporter", Boom)
-
-    rc = replay.main(["--dry-run"])
-    out = capsys.readouterr().out
-
-    assert rc == 0
-    assert "run-x.jsonl" in out
-    assert "would replay" in out
-    assert called == []
+    assert replay.replay_file(rep, path, override_destination=True) == (1, 0, True)
+    assert not path.exists()
 
 
-def test_main_no_files_returns_zero(capsys):
-    rc = replay.main([])
-    assert rc == 0
+def test_replay_legacy_requires_flag(tmp_path: Path) -> None:
+    legacy = tmp_path / "run-1.jsonl"
+    legacy.write_text(
+        json.dumps(
+            {
+                "run_id": "run-1",
+                "nodeid": "test_a.py::test_old",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "status": "passed",
+                "when_phase": "call",
+                "duration": 0.2,
+            }
+        )
+        + "\nnot-json\n",
+        encoding="utf-8",
+    )
+    rep = _FakeReporter()
+    assert replay.replay_file(rep, legacy, allow_legacy=False) == (0, 0, False)
+    assert legacy.exists()
+
+    count, skipped, ok = replay.replay_file(rep, legacy, allow_legacy=True)
+    assert (count, skipped, ok) == (1, 1, True)
+    assert not legacy.exists()
+    assert rep.flushed_results[0][0]["record_id"]
+
+
+def test_replay_retains_file_on_flush_failure(tmp_path: Path) -> None:
+    path = buffer.write_batch(
+        [_row()], "run-1", kind="results", destination=DEST, directory=tmp_path
+    )
+    rep = _FakeReporter(ok=False)
+    assert replay.replay_file(rep, path) == (0, 0, False)
+    assert path.exists()
+
+
+def test_main_dry_run_and_cli_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert replay.main([str(tmp_path)]) == 0
     assert "no buffer files found" in capsys.readouterr().err
 
+    path = buffer.write_batch(
+        [_row()], "run-1", kind="results", destination=DEST, directory=tmp_path
+    )
+    assert replay.main(["--dry-run", str(tmp_path)]) == 0
+    assert str(path) in capsys.readouterr().out
 
-def test_main_requires_ch_url_when_files_exist(tmp_path, capsys):
-    buf = tmp_path / "pytest-test-observer"
-    buf.mkdir()
-    (buf / "x.jsonl").write_text('{"nodeid": "t"}\n')
-
-    rc = replay.main([])
-    assert rc == 2
+    assert replay.main([str(tmp_path)]) == 2
     assert "--ch-url is required" in capsys.readouterr().err
 
 
-def test_main_runs_reporter_and_returns_zero_on_success(tmp_path, capsys, monkeypatch):
-    buf = tmp_path / "pytest-test-observer"
-    buf.mkdir()
-    (buf / "run-1.jsonl").write_text('{"nodeid": "a"}\n{"nodeid": "b"}\n')
+def test_main_replays_directory_with_mock_reporter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = buffer.write_batch(
+        [_row()], "run-1", kind="results", destination=DEST, directory=tmp_path
+    )
+    fake = _FakeReporter()
+    factory = MagicMock(return_value=fake)
+    monkeypatch.setattr(replay, "ClickHouseReporter", factory)
 
-    monkeypatch.setattr(replay, "ClickHouseReporter", lambda **kw: _SuccessfulReporter(ok=True))
-
-    rc = replay.main(["--ch-url=localhost:8123"])
-    out = capsys.readouterr().out
-
+    rc = replay.main(["--ch-url=localhost:8123", str(tmp_path)])
     assert rc == 0
-    assert "2 rows" in out
-    assert "0 files failed" in out
+    assert not path.exists()
+    factory.assert_called_once()
 
 
-def test_main_returns_one_when_a_file_fails(tmp_path, capsys, monkeypatch):
-    buf = tmp_path / "pytest-test-observer"
-    buf.mkdir()
-    (buf / "run-fail.jsonl").write_text('{"nodeid": "t"}\n')
+def test_replay_legacy_all_malformed_retains_file_and_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warn = MagicMock()
+    monkeypatch.setattr(replay, "warn", warn)
+    rep = _FakeReporter()
 
-    monkeypatch.setattr(replay, "ClickHouseReporter", lambda **kw: _SuccessfulReporter(ok=False))
+    malformed = tmp_path / "run-bad.jsonl"
+    malformed.write_text("not json\n{broken\n[1, 2, 3]\n", encoding="utf-8")
 
-    rc = replay.main(["--ch-url=localhost:8123"])
-    out = capsys.readouterr().out
+    assert replay.replay_file(rep, malformed, allow_legacy=True) == (0, 3, False)
+    assert malformed.exists()
+    assert rep.flushed_results == []
+    assert rep.flushed_events == []
+    warn.assert_called_once()
+    assert "no valid rows" in warn.call_args.args[0]
+
+    warn.reset_mock()
+    empty = tmp_path / "run-empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+
+    assert replay.replay_file(rep, empty, allow_legacy=True) == (0, 0, True)
+    assert empty.exists()
+    assert rep.flushed_results == []
+    assert rep.flushed_events == []
+    warn.assert_not_called()
+
+
+def test_find_buffer_files_warns_only_for_explicit_missing_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warn = MagicMock()
+    monkeypatch.setattr(replay, "warn", warn)
+
+    missing = tmp_path / "does-not-exist"
+    assert replay.find_buffer_files([missing]) == []
+    warn.assert_called_once()
+    assert "no such file or directory" in warn.call_args.args[0]
+
+    warn.reset_mock()
+    monkeypatch.setenv("PYTEST_OBSERVER_BUFFER_DIR", str(tmp_path / "missing-buffer"))
+    assert replay.find_buffer_files([]) == []
+    warn.assert_not_called()
+
+
+def test_main_allow_legacy_requires_db_and_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    legacy = tmp_path / "run-legacy.jsonl"
+    legacy.write_text(
+        json.dumps(
+            {
+                "run_id": "run-1",
+                "nodeid": "test_a.py::test_old",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "status": "passed",
+                "when_phase": "call",
+                "duration": 0.2,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    base = ["--allow-legacy", "--ch-url=localhost:8123", str(tmp_path)]
+
+    assert replay.main([*base, "--ch-table=pytest_results"]) == 2
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "--allow-legacy requires --ch-db and --ch-table" in err
+
+    assert replay.main([*base, "--ch-db=default"]) == 2
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "--allow-legacy requires --ch-db and --ch-table" in err
+    assert legacy.exists()
+
+    rep = _FakeReporter()
+    factory = MagicMock(return_value=rep)
+    monkeypatch.setattr(replay, "ClickHouseReporter", factory)
+
+    assert replay.main([*base, "--ch-db=default", "--ch-table=pytest_results"]) == 0
+    factory.assert_called_once()
+    assert not legacy.exists()
+    assert rep.flushed_results[0][0]["record_id"]
+
+
+def test_main_reads_v1_batch_once_and_handles_corrupt_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    valid = buffer.write_batch(
+        [_row()], "run-1", kind="results", destination=DEST, directory=tmp_path
+    )
+    corrupt = tmp_path / "corrupt.jsonl"
+    corrupt.write_text(
+        json.dumps(
+            {
+                "_observer_batch": {
+                    "format_version": buffer.FORMAT_VERSION,
+                    "run_id": "run-1",
+                    "kind": "results",
+                    "destination": {
+                        "endpoint": DEST["endpoint"],
+                        "db": "not a valid db",
+                        "table": DEST["table"],
+                    },
+                    "row_count": 1,
+                }
+            }
+        )
+        + "\n"
+        + json.dumps(_row(), default=str)
+        + "\n",
+        encoding="utf-8",
+    )
+
+    calls: list[Path] = []
+    original_read_batch = buffer.read_batch
+
+    def spy_read_batch(path: Path) -> tuple[dict, list[dict]]:
+        calls.append(path)
+        return original_read_batch(path)
+
+    monkeypatch.setattr(buffer, "read_batch", spy_read_batch)
+
+    rep = _FakeReporter()
+    factory = MagicMock(return_value=rep)
+    monkeypatch.setattr(replay, "ClickHouseReporter", factory)
+
+    rc = replay.main(
+        [
+            "--ch-url=localhost:8123",
+            "--ch-db=default",
+            "--ch-table=pytest_results",
+            str(tmp_path),
+        ]
+    )
 
     assert rc == 1
-    assert "FAILED" in out
-    assert "1 files failed" in out
+    assert calls.count(valid) == 1
+    assert calls.count(corrupt) == 1
+    assert len(calls) == 2
+    assert not valid.exists()
+    assert corrupt.exists()
 
 
-def test_parse_jsonl_events_text_fills_missing_columns_with_defaults():
-    text = '{"event_name": "cache_miss"}\n'
-    rows, skipped = replay.parse_jsonl_text(text, EVENTS_COLUMN_DEFAULTS)
-    assert skipped == 0
-    assert len(rows) == 1
-    row = rows[0]
-    for col in EVENTS_COLUMNS:
-        assert col in row, f"missing default for column {col!r}"
-    assert row["seq"] == 0
-    assert row["payload"] == {}
-    assert row["run_id"] == ""
+def test_replay_unlink_failure_reports_replayed_rows_not_invalid_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = buffer.write_batch(
+        [_row()], "run-1", kind="results", destination=DEST, directory=tmp_path
+    )
+    warn = MagicMock()
+    monkeypatch.setattr(replay, "warn", warn)
+
+    def fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    rep = _FakeReporter()
+
+    assert replay.replay_file(rep, path) == (1, 0, False)
+    assert len(rep.flushed_results) == 1
+    assert path.exists()
+    warn.assert_called_once()
+    assert "failed to delete file" in warn.call_args.args[0]
+    assert "invalid batch" not in warn.call_args.args[0]
 
 
-def test_replay_file_routes_events_file_to_flush_events(tmp_path):
-    f = tmp_path / "run-1_events.jsonl"
-    f.write_text('{"event_name": "hit", "payload": {"k": "v"}}\n')
-    reporter = _SuccessfulReporter(ok=True)
+def test_main_uses_batch_destination_without_cli_db_and_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom_dest = {"endpoint": "http://localhost:8123", "db": "analytics", "table": "ci_results"}
+    path = buffer.write_batch(
+        [_row()], "run-1", kind="results", destination=custom_dest, directory=tmp_path
+    )
+    fake = _FakeReporter(db="analytics", table="ci_results")
+    factory = MagicMock(return_value=fake)
+    monkeypatch.setattr(replay, "ClickHouseReporter", factory)
 
-    rows, skipped, ok = replay.replay_file(reporter, f, keep=False)
-
-    assert rows == 1
-    assert skipped == 0
-    assert ok is True
-    assert not f.exists()
-    assert reporter.event_calls == [
-        (
-            [
-                {
-                    "event_name": "hit",
-                    "payload": {"k": "v"},
-                    **{
-                        c: replay.EVENTS_COLUMN_DEFAULTS[c]
-                        for c in replay.EVENTS_COLUMN_DEFAULTS
-                        if c not in ("event_name", "payload")
-                    },
-                }
-            ],
-            "run-1",
-            False,
-        )
-    ]
-    assert reporter.calls == []
-
-
-def test_replay_file_results_file_does_not_call_flush_events(tmp_path):
-    f = tmp_path / "run-1.jsonl"
-    f.write_text('{"nodeid": "t"}\n')
-    reporter = _SuccessfulReporter(ok=True)
-
-    replay.replay_file(reporter, f, keep=False)
-
-    assert reporter.calls != []
-    assert reporter.event_calls == []
-
-
-def test_replay_file_events_extracts_run_id_correctly(tmp_path):
-    f = tmp_path / "abc-123_events.jsonl"
-    f.write_text('{"event_name": "e"}\n')
-    reporter = _SuccessfulReporter(ok=True)
-
-    replay.replay_file(reporter, f, keep=False)
-
-    _, run_id, _ = reporter.event_calls[0]
-    assert run_id == "abc-123"
-
-
-def test_main_replays_events_and_results_separately(tmp_path, capsys, monkeypatch):
-    buf = tmp_path / "pytest-test-observer"
-    buf.mkdir()
-    (buf / "run-1.jsonl").write_text('{"nodeid": "t"}\n')
-    (buf / "run-1_events.jsonl").write_text('{"event_name": "hit"}\n')
-
-    reporter = _SuccessfulReporter(ok=True)
-    monkeypatch.setattr(replay, "ClickHouseReporter", lambda **kw: reporter)
-
-    rc = replay.main(["--ch-url=localhost:8123"])
-    out = capsys.readouterr().out
+    rc = replay.main(["--ch-url=localhost:8123", str(tmp_path)])
 
     assert rc == 0
-    assert len(reporter.calls) == 1
-    assert len(reporter.event_calls) == 1
-    assert "2 files" in out
+    assert not path.exists()
+    factory.assert_called_once()
+    assert factory.call_args.kwargs["db"] == "analytics"
+    assert factory.call_args.kwargs["table"] == "ci_results"

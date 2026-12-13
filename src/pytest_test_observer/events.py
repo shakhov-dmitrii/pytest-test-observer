@@ -1,11 +1,14 @@
-"""Schema for the per-test events table ({table}_events)."""
+"""Schema and input validation for the per-test events table ({table}_events)."""
 
 from __future__ import annotations
 
-from pytest_test_observer.schema import column_defaults
+from pytest_test_observer.schema import column_defaults, create_table_sql
 
 EVENTS_SCHEMA: tuple = (
+    ("record_id", "String"),
     ("run_id", "String"),
+    ("execution_id", "String"),
+    ("attempt", "UInt32"),
     ("nodeid", "String"),
     ("timestamp", "DateTime64(3)"),
     ("seq", "UInt32"),
@@ -18,12 +21,18 @@ EVENTS_EXPECTED_SCHEMA: dict = dict(EVENTS_SCHEMA)
 EVENTS_COLUMN_DEFAULTS: dict = column_defaults(EVENTS_SCHEMA)
 
 
-def events_column_defs_sql() -> str:
-    return ",\n    ".join(f"{name} {type_}" for name, type_ in EVENTS_SCHEMA)
+CREATE_EVENTS_TABLE_SQL = create_table_sql(EVENTS_SCHEMA)
 
 
-CREATE_EVENTS_TABLE_SQL = (
-    "CREATE TABLE IF NOT EXISTS {table} (\n    "
-    + events_column_defs_sql()
-    + "\n) ENGINE = MergeTree\nORDER BY (nodeid, timestamp, seq)\nPARTITION BY toYYYYMM(timestamp)"
-)
+def validate_event_input(name: object, payload: object = None) -> None:
+    if not isinstance(name, str):
+        raise TypeError("record_event() name must be str")
+    if payload is None:
+        return
+    if not isinstance(payload, dict):
+        raise TypeError("record_event() payload must be a dict of str keys and values")
+    for key, value in payload.items():
+        if not isinstance(key, str):
+            raise TypeError("record_event() payload keys must be str")
+        if not isinstance(value, str):
+            raise TypeError("record_event() payload values must be str")

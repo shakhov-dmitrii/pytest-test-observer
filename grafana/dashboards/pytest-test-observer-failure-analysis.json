@@ -1,0 +1,1156 @@
+{
+  "uid": "pytest-test-observer-failure-analysis",
+  "title": "pytest-test-observer — Failure analysis",
+  "tags": [
+    "pytest",
+    "test-observer",
+    "failures"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "links": [
+    {
+      "title": "Overview",
+      "tooltip": "Back to the pytest-test-observer overview dashboard",
+      "icon": "dashboard",
+      "type": "link",
+      "url": "/d/pytest-test-observer-overview?var-db=${db}&var-table=${table}&var-feature=${feature}&var-story=${story}",
+      "targetBlank": false,
+      "keepTime": true,
+      "includeVars": false
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "db",
+        "label": "Database",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-pytest-observer"
+        },
+        "query": "SELECT name FROM system.databases WHERE match(name, '^[A-Za-z_][A-Za-z0-9_]*$') ORDER BY name",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": false,
+        "multi": false,
+        "current": {
+          "value": "default",
+          "text": "default"
+        }
+      },
+      {
+        "name": "table",
+        "label": "Table",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-pytest-observer"
+        },
+        "query": "SELECT substring(t.name, 1, length(t.name) - 8) FROM system.tables t INNER JOIN system.columns c ON t.database = c.database AND t.name = c.table WHERE t.database = ${db:singlequote} AND t.engine = 'View' AND c.name = 'when_phase' AND endsWith(t.name, '_current') AND match(t.name, '^[A-Za-z_][A-Za-z0-9_]*$') GROUP BY t.name ORDER BY t.name",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": false,
+        "multi": false,
+        "regex": "",
+        "current": {}
+      },
+      {
+        "name": "feature",
+        "label": "Allure feature",
+        "description": "Filter to tests carrying @allure.feature(\"X\"). Pick 'all' to include tests with no allure feature label.",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-pytest-observer"
+        },
+        "query": "SELECT 'all' AS __value, 'all' AS __text UNION ALL SELECT DISTINCT hex(label) AS __value, label AS __text FROM (SELECT arrayJoin(allure_labels['feature']) AS label FROM ${db}.${table}_current WHERE $__timeFilter(timestamp))",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": false,
+        "multi": false,
+        "current": {
+          "value": "all",
+          "text": "all"
+        }
+      },
+      {
+        "name": "story",
+        "label": "Allure story",
+        "description": "Filter to tests carrying @allure.story(\"X\"). Options auto-narrow to stories within the selected feature.",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-pytest-observer"
+        },
+        "query": "SELECT 'all' AS __value, 'all' AS __text UNION ALL SELECT DISTINCT hex(label) AS __value, label AS __text FROM (SELECT arrayJoin(allure_labels['story']) AS label FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))))",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": false,
+        "multi": false,
+        "current": {
+          "value": "all",
+          "text": "all"
+        }
+      },
+      {
+        "name": "branch",
+        "label": "Branch",
+        "description": "Filter failures to a specific git branch. Pick 'all' to include all branches and local runs without branch metadata.",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-pytest-observer"
+        },
+        "query": "SELECT 'all' AS __value, 'all' AS __text UNION ALL SELECT DISTINCT hex(git_branch) AS __value, git_branch AS __text FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND git_branch != '' AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote})))",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": false,
+        "multi": false,
+        "current": {
+          "value": "all",
+          "text": "all"
+        }
+      },
+      {
+        "name": "error_type",
+        "label": "Error type",
+        "description": "Filter panels to a specific exception/crash type (e.g. AssertionError, TimeoutError, WorkerCrash). Pick 'all' to view all error types.",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-pytest-observer"
+        },
+        "query": "SELECT 'all' AS __value, 'all' AS __text UNION ALL SELECT DISTINCT hex(error_type) AS __value, error_type AS __text FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND status IN ('failed', 'broken') AND error_type != '' AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote}))",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": false,
+        "multi": false,
+        "current": {
+          "value": "all",
+          "text": "all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Failed / broken attempts",
+      "description": "Total failed and broken test attempts matching the active filters, including attempts later recovered on retry.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt) SELECT count() AS failed_attempts FROM attempts WHERE attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR attempt_error_type = unhex(${error_type:singlequote}))"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Final failed / broken tests",
+      "description": "Test executions whose final attempt ended failed or broken (excludes failures that passed on a later retry).",
+      "gridPos": {
+        "x": 6,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt), tests AS (SELECT run_id, nodeid, execution_id, argMax(attempt_status, attempt) AS final_status, argMax(attempt_error_type, attempt) AS final_error_type FROM attempts GROUP BY run_id, nodeid, execution_id) SELECT count() AS final_failures FROM tests WHERE final_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR final_error_type = unhex(${error_type:singlequote}))"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Affected unique tests",
+      "description": "Distinct test nodeids with at least one matching failed or broken attempt.",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt) SELECT countDistinct(nodeid) AS affected_tests FROM attempts WHERE attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR attempt_error_type = unhex(${error_type:singlequote}))"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Distinct error types",
+      "description": "Number of distinct non-empty exception/crash types seen across matching failed and broken attempts.",
+      "gridPos": {
+        "x": 18,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "purple",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt) SELECT countDistinctIf(attempt_error_type, attempt_error_type != '') AS error_types FROM attempts WHERE attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR attempt_error_type = unhex(${error_type:singlequote}))"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Failures over time by error type",
+      "description": "Stacked failed and broken attempts over time grouped by top 8 error types (remaining types grouped into Other).",
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 14,
+        "h": 9
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 85,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "axisPlacement": "auto",
+            "axisLabel": "failed attempts"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt), failed_attempts AS (SELECT attempt_ts, if(attempt_error_type = '', '(no error_type)', attempt_error_type) AS err_type FROM attempts WHERE attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR attempt_error_type = unhex(${error_type:singlequote}))), top_types AS (SELECT err_type FROM failed_attempts GROUP BY err_type ORDER BY count() DESC LIMIT 8) SELECT $__timeInterval(attempt_ts) AS time, if(err_type IN (SELECT err_type FROM top_types), err_type, 'Other') AS error_type, count() AS failures FROM failed_attempts GROUP BY time, error_type ORDER BY time"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "piechart",
+      "title": "Failures by phase & status",
+      "description": "Breakdown of failed/broken attempts by the failing pytest phase: call (failed), setup (broken), teardown (broken), or xdist worker_crash (broken).",
+      "gridPos": {
+        "x": 14,
+        "y": 4,
+        "w": 5,
+        "h": 9
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "displayLabels": [
+          "percent"
+        ],
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "donut",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [],
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "call (failed)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "setup (broken)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "teardown (broken)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "worker_crash (broken)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, multiIf(countIf(when_phase = 'worker_crash' AND status = 'broken') > 0, 'worker_crash (broken)', countIf(when_phase = 'setup' AND status = 'broken') > 0, 'setup (broken)', countIf(when_phase = 'call' AND status = 'failed') > 0, 'call (failed)', countIf(when_phase = 'teardown' AND status = 'broken') > 0, 'teardown (broken)', 'other') AS fail_phase, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt) SELECT countIf(fail_phase = 'call (failed)') AS `call (failed)`, countIf(fail_phase = 'setup (broken)') AS `setup (broken)`, countIf(fail_phase = 'teardown (broken)') AS `teardown (broken)`, countIf(fail_phase = 'worker_crash (broken)') AS `worker_crash (broken)` FROM attempts WHERE attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR attempt_error_type = unhex(${error_type:singlequote}))"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "piechart",
+      "title": "Final failures vs recovered retries",
+      "description": "Separates failed/broken attempts whose test execution ultimately failed from flaky attempts that passed on a later retry.",
+      "gridPos": {
+        "x": 19,
+        "y": 4,
+        "w": 5,
+        "h": 9
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "displayLabels": [
+          "percent"
+        ],
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "donut",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [],
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "final_failure"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "recovered_on_retry"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt), test_finals AS (SELECT run_id, nodeid, execution_id, argMax(attempt_status, attempt) AS final_status FROM attempts GROUP BY run_id, nodeid, execution_id) SELECT countIf(t.final_status IN ('failed', 'broken')) AS final_failure, countIf(t.final_status IN ('passed', 'xpass')) AS recovered_on_retry FROM attempts a INNER JOIN test_finals t USING (run_id, nodeid, execution_id) WHERE a.attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR a.attempt_error_type = unhex(${error_type:singlequote}))"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Top error messages / signatures",
+      "description": "Grouped by error_type and first line of error_message. Click an error_type to filter this dashboard to that error type.",
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 24,
+        "h": 10
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "showHeader": true,
+        "footer": {
+          "show": false
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "error_type_hex"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "error_type"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 200
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Filter by this error type",
+                    "url": "/d/pytest-test-observer-failure-analysis?var-db=${db}&var-table=${table}&var-feature=${feature}&var-story=${story}&var-branch=${branch}&var-error_type=${__data.fields.error_type_hex}&${__url_time_range}",
+                    "targetBlank": false
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failed_attempts"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "final_failures"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "recovered_retries"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 140
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "affected_tests"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 125
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "affected_runs"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "last_seen"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              },
+              {
+                "id": "custom.width",
+                "value": 180
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed')) AS attempt_error_message FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt), test_finals AS (SELECT run_id, nodeid, execution_id, argMax(attempt_status, attempt) AS final_status FROM attempts GROUP BY run_id, nodeid, execution_id) SELECT if(a.attempt_error_type = '', '(no error_type)', a.attempt_error_type) AS error_type, if(a.attempt_error_type = '', 'all', hex(a.attempt_error_type)) AS error_type_hex, if(trimBoth(arrayElement(splitByChar('\\n', a.attempt_error_message), 1)) = '', '(no error_message)', trimBoth(arrayElement(splitByChar('\\n', a.attempt_error_message), 1))) AS error_signature, count() AS failed_attempts, countIf(t.final_status IN ('failed', 'broken')) AS final_failures, countIf(t.final_status IN ('passed', 'xpass')) AS recovered_retries, countDistinct(a.nodeid) AS affected_tests, countDistinct(a.run_id) AS affected_runs, max(a.attempt_ts) AS last_seen FROM attempts a INNER JOIN test_finals t USING (run_id, nodeid, execution_id) WHERE a.attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR a.attempt_error_type = unhex(${error_type:singlequote})) GROUP BY error_type, error_type_hex, error_signature ORDER BY failed_attempts DESC, affected_tests DESC LIMIT 30"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Top failing tests",
+      "description": "Tests with the most failed or broken attempts matching the active filters, along with their top error_type and latest error_message. Click a test name to open Test detail.",
+      "gridPos": {
+        "x": 0,
+        "y": 23,
+        "w": 24,
+        "h": 10
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "showHeader": true,
+        "footer": {
+          "show": false
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "nodeid"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "nodeid_hex"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "test"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open test detail",
+                    "url": "/d/pytest-test-observer-test-detail?var-db=${db}&var-table=${table}&var-feature=${feature}&var-story=${story}&var-nodeid=${__data.fields.nodeid_hex}&${__url_time_range}",
+                    "targetBlank": false
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "fail_rate_pct"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "gradient"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 10
+                    },
+                    {
+                      "color": "red",
+                      "value": 30
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "last_failed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              },
+              {
+                "id": "custom.width",
+                "value": 180
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed')) AS attempt_error_message FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt), test_finals AS (SELECT run_id, nodeid, execution_id, argMax(attempt_status, attempt) AS final_status, argMax(attempt_error_type, attempt) AS final_error_type FROM attempts GROUP BY run_id, nodeid, execution_id), test_totals AS (SELECT nodeid, count() AS runs, countIf(final_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR final_error_type = unhex(${error_type:singlequote}))) AS final_failures FROM test_finals GROUP BY nodeid), fail_stats AS (SELECT nodeid, count() AS failed_attempts, arrayElement(topKIf(1)(attempt_error_type, attempt_error_type != ''), 1) AS top_error_type, argMaxIf(attempt_error_message, attempt_ts, attempt_error_message != '') AS sample_message, max(attempt_ts) AS last_failed FROM attempts WHERE attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR attempt_error_type = unhex(${error_type:singlequote})) GROUP BY nodeid) SELECT arrayElement(splitByString('::', f.nodeid), -1) AS test, f.nodeid AS nodeid, hex(f.nodeid) AS nodeid_hex, f.failed_attempts, t.final_failures, t.runs, t.final_failures / nullIf(t.runs, 0) * 100 AS fail_rate_pct, f.top_error_type, f.sample_message, f.last_failed FROM fail_stats f INNER JOIN test_totals t USING (nodeid) ORDER BY f.failed_attempts DESC, t.final_failures DESC LIMIT 25"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Recent failed & broken attempts (most recent first)",
+      "description": "Individual failed and broken attempts matching the active filters, with phase, recovery status, error diagnostics, and CI/git context.",
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 24,
+        "h": 11
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-pytest-observer"
+      },
+      "options": {
+        "showHeader": true,
+        "footer": {
+          "show": false
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "nodeid"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "nodeid_hex"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "time"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              },
+              {
+                "id": "custom.width",
+                "value": 180
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "test"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open test detail",
+                    "url": "/d/pytest-test-observer-test-detail?var-db=${db}&var-table=${table}&var-feature=${feature}&var-story=${story}&var-nodeid=${__data.fields.nodeid_hex}&${__url_time_range}",
+                    "targetBlank": false
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "failed": {
+                        "color": "red",
+                        "index": 0
+                      },
+                      "broken": {
+                        "color": "orange",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "recovered"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 95
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "yes": {
+                        "color": "yellow",
+                        "index": 0
+                      },
+                      "no": {
+                        "color": "red",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-pytest-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH attempts AS (SELECT run_id, nodeid, execution_id, attempt, max(timestamp) AS attempt_ts, multiIf(countIf(status = 'broken') > 0, 'broken', countIf(status = 'failed') > 0, 'failed', countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', 'unknown') AS attempt_status, multiIf(countIf(when_phase = 'worker_crash' AND status = 'broken') > 0, 'worker_crash', countIf(when_phase = 'setup' AND status = 'broken') > 0, 'setup', countIf(when_phase = 'call' AND status = 'failed') > 0, 'call', countIf(when_phase = 'teardown' AND status = 'broken') > 0, 'teardown', 'other') AS fail_phase, argMaxIf(error_type, timestamp, error_type != '' AND status IN ('broken', 'failed')) AS attempt_error_type, argMaxIf(error_message, timestamp, error_message != '' AND status IN ('broken', 'failed')) AS attempt_error_message, anyIf(ci_provider, ci_provider != '') AS attempt_ci_provider, anyIf(ci_run_id, ci_run_id != '') AS attempt_ci_run_id, anyIf(git_branch, git_branch != '') AS attempt_git_branch, anyIf(git_commit, git_commit != '') AS attempt_git_commit, anyIf(worker_id, worker_id != '') AS attempt_worker_id FROM ${db}.${table}_current WHERE $__timeFilter(timestamp) AND (${feature:singlequote} = 'all' OR has(allure_labels['feature'], unhex(${feature:singlequote}))) AND (${story:singlequote} = 'all' OR has(allure_labels['story'], unhex(${story:singlequote}))) AND (${branch:singlequote} = 'all' OR git_branch = unhex(${branch:singlequote})) GROUP BY run_id, nodeid, execution_id, attempt), test_finals AS (SELECT run_id, nodeid, execution_id, argMax(attempt_status, attempt) AS final_status FROM attempts GROUP BY run_id, nodeid, execution_id) SELECT a.attempt_ts AS time, arrayElement(splitByString('::', a.nodeid), -1) AS test, a.nodeid AS nodeid, hex(a.nodeid) AS nodeid_hex, a.attempt_status AS status, a.fail_phase AS phase, a.attempt, if(t.final_status IN ('passed', 'xpass'), 'yes', 'no') AS recovered, a.attempt_error_type AS error_type, a.attempt_error_message AS error_message, if(a.attempt_ci_provider = 'local' OR a.attempt_ci_run_id = '', 'local', concat(a.attempt_ci_provider, ' #', a.attempt_ci_run_id)) AS pipeline, if(a.attempt_git_branch = '', '—', a.attempt_git_branch) AS branch, substring(a.attempt_git_commit, 1, 8) AS commit, a.attempt_worker_id AS worker_id FROM attempts a INNER JOIN test_finals t USING (run_id, nodeid, execution_id) WHERE a.attempt_status IN ('failed', 'broken') AND (${error_type:singlequote} = 'all' OR a.attempt_error_type = unhex(${error_type:singlequote})) ORDER BY time DESC, a.attempt DESC LIMIT 100"
+        }
+      ]
+    }
+  ]
+}

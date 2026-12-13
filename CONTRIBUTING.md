@@ -2,21 +2,38 @@
 
 This document is for people modifying the plugin itself. For end-user docs see [`README.md`](./README.md).
 
-N.B. The contributing guide is still in progress.
-
 ## Prerequisites
 
-- [`uv`](https://docs.astral.sh/uv/) ≥ 0.10
-- Python ≥ 3.9
-- Docker
+- [`uv`](https://docs.astral.sh/uv/) >= 0.10
+- Python >= 3.10
+- Docker (for ClickHouse integration & smoke verification)
 
-## First-time setup
+## Setup & local checks
 
 ```bash
-uv sync
-uv run pytest -v
-docker compose up -d
-make smoke
+# Sync locked dev environment and install pre-commit / pre-push hooks
+make install
+
+# Format, lint, and type-check
+make format
+make lint
+make typecheck
+
+# Run unit tests and branch coverage (90% minimum gate)
+make test
+make coverage
 ```
 
-To see the result, open Grafana on localhost: <http://localhost:3000/>
+## ClickHouse integration & load tests
+
+Start the local ClickHouse + Grafana stack and run the full integration suite:
+
+```bash
+docker compose up -d
+make smoke
+
+# Optional: run single-process + xdist load verification
+LOADTEST_COUNT=1000 uv run python loadtest/run_loadtest.py
+```
+
+Open Grafana on localhost to inspect the dashboards: <http://localhost:3000/> (`admin` / `admin`).

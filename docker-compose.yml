@@ -3,8 +3,8 @@ services:
     image: clickhouse/clickhouse-server:24.8
     container_name: pytest-test-observer-clickhouse
     ports:
-      - "8123:8123"   # HTTP interface (used by clickhouse-connect)
-      - "9000:9000"   # native protocol (used by clickhouse-client)
+      - "127.0.0.1:8123:8123"   # HTTP interface (used by clickhouse-connect)
+      - "127.0.0.1:9000:9000"   # native protocol (used by clickhouse-client)
     environment:
       CLICKHOUSE_DB: default
       CLICKHOUSE_USER: default
@@ -26,13 +26,13 @@ services:
     restart: unless-stopped
 
   grafana:
-    image: grafana/grafana:11.3.0
+    image: grafana/grafana:13.2.5
     container_name: pytest-test-observer-grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      # Auto-install the official ClickHouse datasource on first boot.
-      GF_INSTALL_PLUGINS: "grafana-clickhouse-datasource"
+      # Install the tested datasource version before provisioning dashboards.
+      GF_PLUGINS_PREINSTALL_SYNC: "grafana-clickhouse-datasource@4.23.4"
       # Default admin/admin; OK for local dev only.
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin

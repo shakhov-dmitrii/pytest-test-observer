@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from pytest_test_observer import context
@@ -7,145 +9,148 @@ from pytest_test_observer.constants import _CI_PROVIDERS
 
 
 @pytest.fixture(autouse=True)
-def _clear_ci_env(monkeypatch):
-    sentinel_vars = {p.sentinel for p in _CI_PROVIDERS}
-    extra_vars = {
-        "GITHUB_RUN_ID",
-        "GITHUB_SHA",
-        "GITHUB_REF_NAME",
-        "GITHUB_HEAD_REF",
-        "CI_PIPELINE_ID",
-        "CI_COMMIT_SHA",
-        "CI_COMMIT_REF_NAME",
-        "CIRCLE_BUILD_NUM",
-        "CIRCLE_SHA1",
-        "CIRCLE_BRANCH",
-        "BUILD_ID",
-        "BUILD_NUMBER",
-        "GIT_COMMIT",
-        "GIT_BRANCH",
-    }
-    for var in sentinel_vars | extra_vars:
-        monkeypatch.delenv(var, raising=False)
+def _clear_ci_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for provider in _CI_PROVIDERS:
+        for var in (
+            provider.sentinel,
+            *provider.run_id_vars,
+            *provider.commit_vars,
+            *provider.branch_vars,
+        ):
+            monkeypatch.delenv(var, raising=False)
 
 
 class _Completed:
-    def __init__(self, stdout: str):
+    def __init__(self, stdout: str) -> None:
         self.stdout = stdout
         self.returncode = 0
 
 
-def test_github_actions(monkeypatch):
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setenv("GITHUB_RUN_ID", "12345")
-    monkeypatch.setenv("GITHUB_SHA", "deadbeef")
-    monkeypatch.setenv("GITHUB_REF_NAME", "main")
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        (
+            {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_RUN_ID": "12345",
+                "GITHUB_SHA": "deadbeef",
+                "GITHUB_REF_NAME": "main",
+            },
+            {
+                "ci_provider": "github",
+                "ci_run_id": "12345",
+                "git_commit": "deadbeef",
+                "git_branch": "main",
+            },
+        ),
+        (
+            {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_HEAD_REF": "feature/x",
+                "GITHUB_REF_NAME": "1234/merge",
+            },
+            {
+                "ci_provider": "github",
+                "ci_run_id": "",
+                "git_commit": "",
+                "git_branch": "feature/x",
+            },
+        ),
+        (
+            {
+                "GITLAB_CI": "true",
+                "CI_PIPELINE_ID": "999",
+                "CI_COMMIT_SHA": "abc123",
+                "CI_COMMIT_REF_NAME": "develop",
+            },
+            {
+                "ci_provider": "gitlab",
+                "ci_run_id": "999",
+                "git_commit": "abc123",
+                "git_branch": "develop",
+            },
+        ),
+        (
+            {
+                "CIRCLECI": "true",
+                "CIRCLE_BUILD_NUM": "77",
+                "CIRCLE_SHA1": "f00d",
+                "CIRCLE_BRANCH": "release",
+            },
+            {
+                "ci_provider": "circle",
+                "ci_run_id": "77",
+                "git_commit": "f00d",
+                "git_branch": "release",
+            },
+        ),
+        (
+            {
+                "JENKINS_URL": "http://jenkins/",
+                "BUILD_ID": "42",
+                "GIT_COMMIT": "cafe",
+                "GIT_BRANCH": "origin/main",
+            },
+            {
+                "ci_provider": "jenkins",
+                "ci_run_id": "42",
+                "git_commit": "cafe",
+                "git_branch": "origin/main",
+            },
+        ),
+        (
+            {
+                "JENKINS_URL": "http://jenkins/",
+                "BUILD_NUMBER": "7",
+            },
+            {
+                "ci_provider": "jenkins",
+                "ci_run_id": "7",
+                "git_commit": "",
+                "git_branch": "",
+            },
+        ),
+    ],
+)
+def test_detect_ci_context_providers(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], expected: dict[str, str]
+) -> None:
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert context.is_ci() is True
+    assert context.detect_ci_context() == expected
 
-    ctx = context.detect_ci_context()
-    assert ctx == {
-        "ci_provider": "github",
-        "ci_run_id": "12345",
-        "git_commit": "deadbeef",
-        "git_branch": "main",
-    }
+
+def test_is_ci_false_when_no_sentinels() -> None:
+    assert context.is_ci() is False
 
 
-def test_github_actions_pull_request_uses_head_ref(monkeypatch):
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setenv("GITHUB_HEAD_REF", "feature/x")
-    monkeypatch.setenv("GITHUB_REF_NAME", "1234/merge")
-    ctx = context.detect_ci_context()
-    assert ctx["git_branch"] == "feature/x"
+def test_local_fallback_queries_git_commit_and_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[list[str]] = []
 
-
-def test_gitlab(monkeypatch):
-    monkeypatch.setenv("GITLAB_CI", "true")
-    monkeypatch.setenv("CI_PIPELINE_ID", "999")
-    monkeypatch.setenv("CI_COMMIT_SHA", "abc123")
-    monkeypatch.setenv("CI_COMMIT_REF_NAME", "develop")
-
-    ctx = context.detect_ci_context()
-    assert ctx["ci_provider"] == "gitlab"
-    assert ctx["ci_run_id"] == "999"
-    assert ctx["git_commit"] == "abc123"
-    assert ctx["git_branch"] == "develop"
-
-
-def test_circle(monkeypatch):
-    monkeypatch.setenv("CIRCLECI", "true")
-    monkeypatch.setenv("CIRCLE_BUILD_NUM", "77")
-    monkeypatch.setenv("CIRCLE_SHA1", "f00d")
-    monkeypatch.setenv("CIRCLE_BRANCH", "release")
-
-    ctx = context.detect_ci_context()
-    assert ctx == {
-        "ci_provider": "circle",
-        "ci_run_id": "77",
-        "git_commit": "f00d",
-        "git_branch": "release",
-    }
-
-
-def test_jenkins(monkeypatch):
-    monkeypatch.setenv("JENKINS_URL", "http://jenkins/")
-    monkeypatch.setenv("BUILD_ID", "42")
-    monkeypatch.setenv("GIT_COMMIT", "cafe")
-    monkeypatch.setenv("GIT_BRANCH", "origin/main")
-
-    ctx = context.detect_ci_context()
-    assert ctx["ci_provider"] == "jenkins"
-    assert ctx["ci_run_id"] == "42"
-
-
-def test_local_fallback_uses_git(monkeypatch):
-    captured = []
-
-    def fake_run(args, **kwargs):
+    def fake_run(args: list[str], **kwargs: Any) -> _Completed:
         captured.append(args)
-        if "HEAD" in args and "--abbrev-ref" not in args:
+        if args == ["git", "rev-parse", "HEAD"]:
             return _Completed("commit-sha\n")
-        if "--abbrev-ref" in args:
+        if args == ["git", "rev-parse", "--abbrev-ref", "HEAD"]:
             return _Completed("local-branch\n")
-        return _Completed("")
+        raise AssertionError(f"unexpected git command: {args}")
 
     monkeypatch.setattr(context.subprocess, "run", fake_run)
-
-    ctx = context.detect_ci_context()
-    assert ctx == {
+    assert context.detect_ci_context() == {
         "ci_provider": "local",
         "ci_run_id": "",
         "git_commit": "commit-sha",
         "git_branch": "local-branch",
     }
+    assert captured == [
+        ["git", "rev-parse", "HEAD"],
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+    ]
 
 
-def test_is_ci_false_when_no_sentinels():
-    assert context.is_ci() is False
-
-
-def test_is_ci_true_with_github(monkeypatch):
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    assert context.is_ci() is True
-
-
-def test_is_ci_true_with_gitlab(monkeypatch):
-    monkeypatch.setenv("GITLAB_CI", "true")
-    assert context.is_ci() is True
-
-
-def test_is_ci_true_with_circle(monkeypatch):
-    monkeypatch.setenv("CIRCLECI", "true")
-    assert context.is_ci() is True
-
-
-def test_is_ci_true_with_jenkins(monkeypatch):
-    monkeypatch.setenv("JENKINS_URL", "http://jenkins/")
-    assert context.is_ci() is True
-
-
-def test_local_git_failure_returns_empty(git_not_installed):
-    ctx = context.detect_ci_context()
-    assert ctx == {
+def test_local_git_failure_returns_empty(git_not_installed: None) -> None:
+    assert context.detect_ci_context() == {
         "ci_provider": "local",
         "ci_run_id": "",
         "git_commit": "",

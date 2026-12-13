@@ -19,6 +19,11 @@ OPTION_SPECS: tuple[tuple[str, str, str, str | None], ...] = (
     ("--ch-send-from", "ch_send_from", "PYTEST_OBSERVER_CH_SEND_FROM", "any"),
     ("--ch-auto-migrate", "ch_auto_migrate", "PYTEST_OBSERVER_CH_AUTO_MIGRATE", "true"),
     ("--custom-events", "custom_events", "PYTEST_OBSERVER_CUSTOM_EVENTS", "false"),
+    ("--observer-batch-size", "observer_batch_size", "PYTEST_OBSERVER_BATCH_SIZE", "500"),
+    ("--observer-batch-bytes", "observer_batch_bytes", "PYTEST_OBSERVER_BATCH_BYTES", "8388608"),
+    ("--observer-flush-interval", "observer_flush_interval", "PYTEST_OBSERVER_FLUSH_INTERVAL", "5"),
+    ("--observer-flush-timeout", "observer_flush_timeout", "PYTEST_OBSERVER_FLUSH_TIMEOUT", "10"),
+    ("--observer-buffer-dir", "observer_buffer_dir", "PYTEST_OBSERVER_BUFFER_DIR", None),
 )
 
 _HELP: dict[str, str] = {
@@ -27,9 +32,17 @@ _HELP: dict[str, str] = {
     "ch_password": "ClickHouse password.",
     "ch_db": "ClickHouse database name.",
     "ch_table": "ClickHouse table name.",
-    "ch_send_from": "When to send: 'any' (default: local + CI) or 'ci' (skip when no CI env detected).",
+    "ch_send_from": (
+        "When to send: 'any' (default: local + CI), 'ci' (skip when no CI env detected), "
+        "or 'never'/'off' (disable even if ch_url is set in pyproject.toml)."
+    ),
     "ch_auto_migrate": "Auto-add missing columns via ALTER TABLE when the schema drifts forward. true/false (default true).",
     "custom_events": "Enable the record_event fixture and flush events to {table}_events. true/false (default false).",
+    "observer_batch_size": "Maximum number of rows per batch.",
+    "observer_batch_bytes": "Target maximum serialized batch bytes.",
+    "observer_flush_interval": "Maximum interval in seconds between background flushes.",
+    "observer_flush_timeout": "Session-end wait budget for network delivery in seconds.",
+    "observer_buffer_dir": "Fallback spool directory for failed batches; defaults to XDG cache.",
 }
 
 
