@@ -3,10 +3,13 @@
 [![PyPI - Version](https://img.shields.io/pypi/v/pytest-test-observer.svg?logo=pypi&logoColor=white)](https://pypi.org/project/pytest-test-observer/)
 [![PyPI - Python Version](https://img.shields.io/pypi/pyversions/pytest-test-observer.svg?logo=python&logoColor=white)](https://pypi.org/project/pytest-test-observer/)
 [![CI](https://github.com/shakhov-dmitrii/pytest-test-observer/actions/workflows/ci.yml/badge.svg)](https://github.com/shakhov-dmitrii/pytest-test-observer/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Grafana-F46800?logo=grafana&logoColor=white)](https://shakhovdmitrii.grafana.net/public-dashboards/d2e5b2c148664cebaeeec986f18351e1)
 
 An easy-to-use pytest plugin to take your test observability to the next level. Compatible with `allure-pytest`.
 
-![pytest-test-observer Grafana Overview dashboard](image.png)
+[![pytest-test-observer Grafana Overview dashboard](image.png)](https://shakhovdmitrii.grafana.net/public-dashboards/d2e5b2c148664cebaeeec986f18351e1)
+
+**Live demo (real ClickHouse + CI data):** [Overview](https://shakhovdmitrii.grafana.net/public-dashboards/d2e5b2c148664cebaeeec986f18351e1) · [Failure analysis](https://shakhovdmitrii.grafana.net/public-dashboards/e98b113eef2a47e98f2c33164edf4196) · [Test detail](https://shakhovdmitrii.grafana.net/public-dashboards/cc26c3437abf41aeaa7858d6c26ab78c)
 
 ## Install
 
