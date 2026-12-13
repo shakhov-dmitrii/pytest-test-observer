@@ -36,7 +36,7 @@ jobs:
       DEMO_CH_USER: ${{ secrets.DEMO_CH_USER || 'default' }}
       DEMO_CH_DB: ${{ secrets.DEMO_CH_DB || 'default' }}
       PYTEST_OBSERVER_CH_PASSWORD: ${{ secrets.DEMO_CH_PASSWORD }}
-      SPOOL_DIR: ${{ runner.temp }}/observer-demo-spool
+      SPOOL_DIR: /tmp/observer-demo-spool
     steps:
       - name: Check ClickHouse demo secrets
         id: check
