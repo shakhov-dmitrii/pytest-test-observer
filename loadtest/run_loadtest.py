@@ -13,21 +13,25 @@ from __future__ import annotations
 
 import json
 import os
-import resource
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 
-CH_CONTAINER = "pytest-test-observer-clickhouse"
-CH_HTTP = "http://localhost:8123"
+from pytest_test_observer.reporter import ClickHouseReporter
+from pytest_test_observer.schema import validate_table_base
 
 
-def _peak_rss_mib() -> float:
-    val = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return val / (1024 * 1024) if sys.platform == "darwin" else val / 1024
+def _connection():
+    return {
+        "url": os.environ.get(
+            "LOADTEST_CH_URL", os.environ.get("PYTEST_OBSERVER_CH_URL", "localhost:8123")
+        ),
+        "user": os.environ.get("PYTEST_OBSERVER_CH_USER", "default"),
+        "password": os.environ.get("PYTEST_OBSERVER_CH_PASSWORD", ""),
+        "db": os.environ.get("PYTEST_OBSERVER_CH_DB", "default"),
+    }
 
 
 def _human_bytes(n: float) -> str:
@@ -40,22 +44,25 @@ def _human_bytes(n: float) -> str:
 
 def _run(label: str, args: list, env: dict | None = None, metrics_path: str | None = None) -> int:
     print(f"\n=== {label} ===", flush=True)
-    print(f"$ uv run pytest {' '.join(args)}", flush=True)
+    print(f"$ {sys.executable} -m pytest {' '.join(args)}", flush=True)
     full_env = {**os.environ, **(env or {})}
     if metrics_path:
         full_env["PYTEST_OBSERVER_METRICS_FILE"] = metrics_path
         # ensure stale data isn't reused
         if os.path.exists(metrics_path):
             os.remove(metrics_path)
-    rss_before = _peak_rss_mib()
     start = time.perf_counter()
-    proc = subprocess.run(["uv", "run", "pytest", *args], env=full_env)
+    with subprocess.Popen([sys.executable, "-m", "pytest", *args], env=full_env) as proc:
+        if hasattr(os, "wait4"):
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            scale = 1024 * 1024 if sys.platform == "darwin" else 1024
+            rss = f"{usage.ru_maxrss / scale:.1f} MiB"
+        else:
+            proc.wait()
+            rss = "unavailable"
     elapsed = time.perf_counter() - start
-    rss_after = _peak_rss_mib()
-    peak_delta = max(rss_after - rss_before, rss_after)
-    print(
-        f"  exit={proc.returncode}  elapsed={elapsed:.2f}s  peak_rss_for_run≈{peak_delta:.1f} MiB"
-    )
+    print(f"  exit={proc.returncode} elapsed={elapsed:.2f}s peak_child_rss={rss}")
     if metrics_path and os.path.exists(metrics_path):
         with open(metrics_path) as f:
             m = json.load(f)
@@ -65,40 +72,60 @@ def _run(label: str, args: list, env: dict | None = None, metrics_path: str | No
         rps = (rows / flush_s) if flush_s > 0 else 0
         bps = (bytes_w / flush_s) if flush_s > 0 else 0
         print(
-            f"  flush:  rows={rows}  data={_human_bytes(bytes_w)}  "
+            f"  flush: acknowledged_rows={rows}  data={_human_bytes(bytes_w)}  "
             f"duration={flush_s:.3f}s  ({rps:,.0f} rows/s, {_human_bytes(bps)}/s)"
         )
     return proc.returncode
 
 
 def _ch_query(sql: str) -> str:
-    return subprocess.check_output(
-        ["docker", "exec", CH_CONTAINER, "clickhouse-client", "-q", sql],
-        text=True,
-    ).strip()
+    reporter = ClickHouseReporter(**_connection(), table="loadtest_probe")
+    try:
+        rows = reporter._get_client().query(sql).result_rows
+        return "\n".join("\t".join(str(value) for value in row) for row in rows)
+    finally:
+        reporter.close()
 
 
 def _verify_clickhouse(table: str, expect_xdist: bool = False) -> None:
-    print(f"\n--- ClickHouse: default.{table} ---", flush=True)
-    if not shutil.which("docker"):
-        print("  docker not on PATH; skipping verification")
-        return
+    table = validate_table_base(table)
+    db = _connection()["db"]
+    from pytest_test_observer.schema import validate_table_name
 
-    try:
-        from loadtest.test_load import expected_counts
-    except ImportError:
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from loadtest.test_load import expected_counts
+    db = validate_table_name(db)
+    report_view = f"{db}.{table}_current"
+    tests_subquery = (
+        "(SELECT run_id, nodeid, execution_id, "
+        "multiIf("
+        "countIf(status = 'broken') > 0, 'broken', "
+        "countIf(status = 'failed') > 0, 'failed', "
+        "countIf(status = 'xpass' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'xpass', "
+        "countIf(status = 'xfail' AND report_kind != 'subtest') > 0, 'xfail', "
+        "countIf(status = 'passed' AND when_phase = 'call' AND report_kind != 'subtest') > 0, 'passed', "
+        "countIf(status = 'skipped' AND report_kind != 'subtest') > 0, 'skipped', "
+        "'unknown') AS status, "
+        "anyIf(worker_id, worker_id != '') AS worker_id "
+        f"FROM {report_view} GROUP BY run_id, nodeid, execution_id)"
+    )
+    print(f"\n--- ClickHouse: {report_view} ---", flush=True)
+
+    if __package__:
+        from .test_load import expected_counts
+    else:
+        try:
+            from test_load import expected_counts
+        except ImportError:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from test_load import expected_counts
 
     expected = expected_counts()
     expected_total = sum(expected.values())
 
-    actual_total = int(_ch_query(f"SELECT count() FROM default.{table}"))
+    actual_total = int(_ch_query(f"SELECT count() FROM {tests_subquery}"))
     print(f"  rows in ClickHouse: {actual_total} (expected {expected_total})")
 
     distribution = _ch_query(
-        f"SELECT status, count() AS n FROM default.{table} "
-        f"GROUP BY status ORDER BY n DESC FORMAT TSV"
+        f"SELECT status, count() AS n FROM {tests_subquery} GROUP BY status ORDER BY n DESC"
     )
     actual = {}
     print("  status distribution:")
@@ -108,9 +135,35 @@ def _verify_clickhouse(table: str, expect_xdist: bool = False) -> None:
         marker = "OK" if actual[status] == expected.get(status, 0) else "MISMATCH"
         print(f"    {status:<10} {n:>8}  (expected {expected.get(status, 0)})  [{marker}]")
 
+    expected_phases = {
+        "setup": expected_total,
+        "call": expected_total - expected.get("broken", 0),
+        "teardown": expected_total,
+    }
+    actual_phases = {}
+    print("  phase report distribution:")
+    for line in _ch_query(
+        f"SELECT when_phase, count() FROM {report_view} GROUP BY when_phase ORDER BY when_phase"
+    ).splitlines():
+        phase, n = line.split("\t")
+        actual_phases[phase] = int(n)
+        marker = "OK" if actual_phases[phase] == expected_phases.get(phase, 0) else "MISMATCH"
+        print(f"    {phase:<10} {n:>8}  (expected {expected_phases.get(phase, 0)})  [{marker}]")
+    report_count, unique_phases = map(
+        int,
+        _ch_query(
+            f"SELECT count(), uniqExact(tuple(nodeid, execution_id, attempt, when_phase)) "
+            f"FROM {report_view}"
+        ).split("\t"),
+    )
+    expected_reports = sum(expected_phases.values())
+    print(
+        f"  phase reports: {report_count} (expected {expected_reports}); "
+        f"unique test/attempt/phase: {unique_phases}"
+    )
+
     worker_ids = _ch_query(
-        f"SELECT worker_id, count() FROM default.{table} "
-        f"GROUP BY worker_id ORDER BY worker_id FORMAT TSV"
+        f"SELECT worker_id, count() FROM {tests_subquery} GROUP BY worker_id ORDER BY worker_id"
     )
     print("  worker_id distribution:")
     worker_id_set = set()
@@ -119,24 +172,25 @@ def _verify_clickhouse(table: str, expect_xdist: bool = False) -> None:
         worker_id_set.add(wid)
         print(f"    {wid:<10} {n:>8}")
 
-    counts_ok = actual == expected and actual_total == expected_total
-    if expect_xdist:
-        xdist_ok = bool(worker_id_set) and all(w.startswith("gw") for w in worker_id_set)
-        if counts_ok and xdist_ok:
-            print(f"  PASS: counts match and {len(worker_id_set)} xdist workers visible.")
-        else:
-            print(
-                f"  FAIL: counts_ok={counts_ok}, "
-                f"all_worker_ids_are_gw*={xdist_ok}, worker_ids={sorted(worker_id_set)}"
-            )
-    else:
-        if counts_ok and worker_id_set == {"master"}:
-            print("  PASS: counts match and only 'master' wrote (single-process).")
-        else:
-            print(
-                f"  FAIL: counts_ok={counts_ok}, worker_ids={sorted(worker_id_set)} "
-                "(expected only 'master')"
-            )
+    counts_ok = (
+        actual == {k: v for k, v in expected.items() if v} and actual_total == expected_total
+    )
+    reports_ok = (
+        actual_phases == {phase: n for phase, n in expected_phases.items() if n}
+        and report_count == expected_reports
+        and unique_phases == report_count
+    )
+    workers_ok = (
+        bool(worker_id_set) and all(w.startswith("gw") for w in worker_id_set)
+        if expect_xdist
+        else worker_id_set == {"master"}
+    )
+    if not counts_ok or not reports_ok or not workers_ok:
+        raise AssertionError(
+            f"counts_ok={counts_ok}, reports_ok={reports_ok}, workers_ok={workers_ok}; "
+            f"observed={actual}"
+        )
+    print("  PASS: final test counts, phase reports, statuses and worker identities match.")
 
 
 def main() -> None:
@@ -151,6 +205,7 @@ def main() -> None:
         "--tb=no",
         "-p",
         "no:cacheprovider",
+        "--observer-flush-timeout=120",
     ]
     print(f"LOADTEST_COUNT={count}, xdist_workers={workers}", flush=True)
 
@@ -159,22 +214,34 @@ def main() -> None:
         m_xdist = os.path.join(tmp, "xdist.json")
 
         print("\n[1/3] baseline (plugin inert, no --ch-url) — measures pytest overhead alone")
-        _run("baseline", common)
+        baseline_exit = _run("baseline", [*common, "--ch-url="])
+        if baseline_exit not in (0, 1):
+            raise RuntimeError(f"baseline failed with unexpected exit {baseline_exit}")
 
         print("\n[2/3] with ClickHouse, single-process")
-        _run(
+        actual_exit = _run(
             "with-clickhouse",
-            [*common, "--ch-url=localhost:8123", f"--ch-table={table_single}"],
+            [*common, f"--ch-url={_connection()['url']}", f"--ch-table={table_single}"],
             metrics_path=m_single,
         )
+        if actual_exit != baseline_exit:
+            raise AssertionError("observer changed pytest exit code")
         _verify_clickhouse(table_single, expect_xdist=False)
 
         print(f"\n[3/3] with ClickHouse + xdist (-n {workers}) — worker→master serialization")
-        _run(
+        actual_exit = _run(
             "with-clickhouse-xdist",
-            [*common, "-n", str(workers), "--ch-url=localhost:8123", f"--ch-table={table_xdist}"],
+            [
+                *common,
+                "-n",
+                str(workers),
+                f"--ch-url={_connection()['url']}",
+                f"--ch-table={table_xdist}",
+            ],
             metrics_path=m_xdist,
         )
+        if actual_exit != baseline_exit:
+            raise AssertionError("observer/xdist changed pytest exit code")
         _verify_clickhouse(table_xdist, expect_xdist=True)
 
 

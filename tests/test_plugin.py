@@ -1,407 +1,46 @@
+"""Tests for ObserverPlugin configuration, row construction, delivery, and runtime safety."""
+
 from __future__ import annotations
 
-import json
-import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from conftest import FakeClient, read_spooled_rows
 
 from pytest_test_observer import plugin as plugin_module
 from pytest_test_observer import reporter as reporter_module
-from pytest_test_observer.plugin import _build_row, _should_record, _worker_id
-from pytest_test_observer.reporter import ClickHouseReporter
+from pytest_test_observer.constants import _CI_PROVIDERS
+from pytest_test_observer.plugin import (
+    _PLUGIN_STASH_KEY,
+    ObserverPlugin,
+    _build_row,
+    _should_record,
+    _worker_id,
+    pytest_unconfigure,
+)
 
-# Plugin tests share the buffer-and-run-id isolation fixture from conftest.py.
 pytestmark = pytest.mark.usefixtures("isolate_buffer_and_run_id")
 
 
-def test_plugin_inert_without_ch_url(pytester, fake_clients):
-    pytester.makepyfile(
-        """
-        def test_pass():
-            assert True
-        """
-    )
-    result = pytester.runpytest_inprocess()
-    result.assert_outcomes(passed=1)
-    assert fake_clients == []
-
-
-def test_records_results_with_markers_and_allure(pytester, fake_clients):
-    pytester.makepyfile(
-        """
-        import allure
-        import pytest
-
-        @pytest.mark.slow
-        @allure.feature("Auth")
-        @allure.severity(allure.severity_level.CRITICAL)
-        @allure.title("Login flow")
-        def test_pass():
-            assert True
-
-        def test_fail():
-            raise ValueError("boom")
-
-        @pytest.mark.skip
-        def test_skip():
-            pass
-        """
-    )
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123",
-        "--ch-table=t",
-    )
-    result.assert_outcomes(passed=1, failed=1, skipped=1)
-
-    assert len(fake_clients) == 1
-    inserts = fake_clients[0].inserts
-    assert len(inserts) == 1
-    table, data, column_names = inserts[0]
-    assert table == "t"
-
-    rows_by_status = {row[column_names.index("status")]: row for row in data}
-    assert set(rows_by_status) == {"passed", "failed", "skipped"}
-
-    passed = rows_by_status["passed"]
-    assert "slow" in passed[column_names.index("markers")]
-    assert passed[column_names.index("allure_labels")] == {
-        "feature": ["Auth"],
-        "severity": ["critical"],
-    }
-    assert passed[column_names.index("allure_severity")] == "critical"
-    assert passed[column_names.index("allure_title")] == "Login flow"
-
-    failed = rows_by_status["failed"]
-    assert failed[column_names.index("when_phase")] == "call"
-
-    for row in data:
-        assert row[column_names.index("run_id")] == "test-run-1"
-        started = row[column_names.index("started_at")]
-        finished = row[column_names.index("finished_at")]
-        assert isinstance(started, int) and isinstance(finished, int)
-        assert started > 0
-        assert finished >= started
-
-
-def test_successful_flush_does_not_create_jsonl_fallback(pytester, fake_clients, tmp_path):
-    pytester.makepyfile("def test_one(): assert True")
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123",
-        "--ch-table=t",
-    )
-    result.assert_outcomes(passed=1)
-
-    assert len(fake_clients) == 1
-    assert len(fake_clients[0].inserts) == 1
-
-    buffer_path = tmp_path / "cache" / "pytest-test-observer" / "test-run-1.jsonl"
-    assert not buffer_path.exists(), (
-        f"unexpected JSONL fallback at {buffer_path}; "
-        "flush thread succeeded but main thread also wrote — race not closed"
+def _fake_call_report(**overrides: Any) -> Any:
+    return SimpleNamespace(
+        **{
+            "nodeid": "tests/test_x.py::test_y",
+            "when": "call",
+            "duration": 0.05,
+            "passed": True,
+            "failed": False,
+            "skipped": False,
+            "outcome": "passed",
+            **overrides,
+        }
     )
 
 
-def test_clickhouse_failure_falls_back_to_jsonl(pytester, monkeypatch, tmp_path):
-    def boom_factory(**kwargs):
-        raise ConnectionError("clickhouse down")
-
-    monkeypatch.setattr(reporter_module.clickhouse_connect, "get_client", boom_factory)
-
-    pytester.makepyfile(
-        """
-        def test_a():
-            assert True
-
-        def test_b():
-            assert True
-        """
-    )
-    result = pytester.runpytest_inprocess("--ch-url=localhost:8123")
-    assert result.ret == 0
-
-    buffer_path = tmp_path / "cache" / "pytest-test-observer" / "test-run-1.jsonl"
-    assert buffer_path.exists(), f"expected {buffer_path} to exist"
-
-    lines = buffer_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2
-    parsed = [json.loads(line) for line in lines]
-    assert {row["nodeid"].rsplit("::", 1)[-1] for row in parsed} == {"test_a", "test_b"}
-    assert all(row["run_id"] == "test-run-1" for row in parsed)
-    assert all(row["status"] == "passed" for row in parsed)
-
-
-def test_slow_events_flush_does_not_rebuffer_successful_results(pytester, monkeypatch, tmp_path):
-    monkeypatch.setattr(plugin_module, "_FLUSH_TIMEOUT", 0.3)
-
-    def fast_flush(self, rows, run_id, *, buffer_on_failure=True):
-        return True
-
-    def slow_flush_events(self, rows, run_id, *, buffer_on_failure=True):
-        time.sleep(2.0)
-        return True
-
-    monkeypatch.setattr(ClickHouseReporter, "flush", fast_flush)
-    monkeypatch.setattr(ClickHouseReporter, "flush_events", slow_flush_events)
-
-    pytester.makepyfile(
-        """
-        def test_one(record_event):
-            record_event("marker", {"k": "v"})
-            assert True
-        """
-    )
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123", "--ch-table=t", "--custom-events=true"
-    )
-    result.assert_outcomes(passed=1)
-
-    results_buffer = tmp_path / "cache" / "pytest-test-observer" / "test-run-1.jsonl"
-    assert not results_buffer.exists(), (
-        f"results were re-buffered at {results_buffer} despite a successful ClickHouse "
-        "insert — the timeout path would duplicate them on replay"
-    )
-
-
-def test_config_from_pytest_ini(pytester, fake_clients):
-    pytester.makefile(
-        ".ini",
-        pytest="""
-            [pytest]
-            ch_url = localhost:8123
-            ch_table = from_ini_table
-            """,
-    )
-    pytester.makepyfile("def test_one(): assert True")
-    result = pytester.runpytest_inprocess()
-    result.assert_outcomes(passed=1)
-    assert len(fake_clients) == 1
-    table, _, _ = fake_clients[0].inserts[0]
-    assert table == "from_ini_table"
-
-
-def test_config_from_env_var(pytester, fake_clients, monkeypatch):
-    monkeypatch.setenv("PYTEST_OBSERVER_CH_URL", "localhost:8123")
-    monkeypatch.setenv("PYTEST_OBSERVER_CH_TABLE", "from_env_table")
-    pytester.makepyfile("def test_one(): assert True")
-    result = pytester.runpytest_inprocess()
-    result.assert_outcomes(passed=1)
-    assert len(fake_clients) == 1
-    table, _, _ = fake_clients[0].inserts[0]
-    assert table == "from_env_table"
-
-
-def test_cli_overrides_env(pytester, fake_clients, monkeypatch):
-    monkeypatch.setenv("PYTEST_OBSERVER_CH_URL", "localhost:8123")
-    monkeypatch.setenv("PYTEST_OBSERVER_CH_TABLE", "env_table")
-    pytester.makepyfile("def test_one(): assert True")
-    result = pytester.runpytest_inprocess("--ch-table=cli_table")
-    result.assert_outcomes(passed=1)
-    table, _, _ = fake_clients[0].inserts[0]
-    assert table == "cli_table"
-
-
-def test_send_from_ci_skips_when_not_in_ci(pytester, fake_clients, monkeypatch):
-    from pytest_test_observer.constants import _CI_PROVIDERS
-
-    for p in _CI_PROVIDERS:
-        monkeypatch.delenv(p.sentinel, raising=False)
-    pytester.makepyfile("def test_one(): assert True")
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123",
-        "--ch-send-from=ci",
-    )
-    result.assert_outcomes(passed=1)
-    assert fake_clients == [], "plugin should be inert outside CI when send_from=ci"
-
-
-def test_send_from_ci_sends_when_in_ci(pytester, fake_clients, monkeypatch):
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    pytester.makepyfile("def test_one(): assert True")
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123",
-        "--ch-send-from=ci",
-        "--ch-table=ci_only",
-    )
-    result.assert_outcomes(passed=1)
-    assert len(fake_clients) == 1
-    table, _, _ = fake_clients[0].inserts[0]
-    assert table == "ci_only"
-
-
-def test_send_from_any_sends_locally(pytester, fake_clients):
-    pytester.makepyfile("def test_one(): assert True")
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123",
-        "--ch-send-from=any",
-    )
-    result.assert_outcomes(passed=1)
-    assert len(fake_clients) == 1
-
-
-def test_async_tests_record_to_clickhouse(pytester, fake_clients):
-    pytest.importorskip("pytest_asyncio")
-
-    pytester.makepyfile(
-        """
-        import asyncio
-        import allure
-        import pytest
-
-        @pytest.mark.asyncio
-        @pytest.mark.smoke
-        @allure.feature("Async API")
-        @allure.severity(allure.severity_level.CRITICAL)
-        async def test_async_pass():
-            await asyncio.sleep(0.01)
-            assert True
-
-        @pytest.mark.asyncio
-        async def test_async_fail():
-            await asyncio.sleep(0)
-            raise ValueError("async boom")
-        """
-    )
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123",
-        "--ch-table=async_t",
-    )
-    result.assert_outcomes(passed=1, failed=1)
-
-    assert len(fake_clients) == 1
-    inserts = fake_clients[0].inserts
-    assert len(inserts) == 1
-    table, data, column_names = inserts[0]
-    assert table == "async_t"
-
-    rows_by_status = {row[column_names.index("status")]: row for row in data}
-    assert set(rows_by_status) == {"passed", "failed"}
-
-    passed = rows_by_status["passed"]
-    assert "smoke" in passed[column_names.index("markers")]
-    assert passed[column_names.index("allure_labels")] == {
-        "feature": ["Async API"],
-        "severity": ["critical"],
-    }
-    assert passed[column_names.index("allure_severity")] == "critical"
-
-    started = passed[column_names.index("started_at")]
-    finished = passed[column_names.index("finished_at")]
-    assert isinstance(started, int) and started > 0
-    assert finished >= started
-    assert passed[column_names.index("duration")] >= 0.01
-
-
-def test_xdist_aggregates_on_master_without_duplicates(xdist_test_suite, fake_clients):
-    pytester = xdist_test_suite
-    result = pytester.runpytest_subprocess(
-        "--ch-url=localhost:8123",
-        "--ch-table=xdist_t",
-        "-n",
-        "2",
-        "-p",
-        "no:cacheprovider",
-    )
-    result.assert_outcomes(passed=2, failed=1, skipped=1)
-
-
-def test_xdist_in_process_records_via_master(xdist_test_suite, fake_clients):
-    pytester = xdist_test_suite
-    result = pytester.runpytest_inprocess(
-        "--ch-url=localhost:8123",
-        "--ch-table=xdist_t",
-        "-n",
-        "2",
-    )
-    result.assert_outcomes(passed=2, failed=1, skipped=1)
-
-    assert len(fake_clients) == 1, (
-        f"expected exactly one ClickHouse client (master only); got {len(fake_clients)}"
-    )
-
-    inserts = fake_clients[0].inserts
-    assert len(inserts) == 1
-    table, data, column_names = inserts[0]
-    assert table == "xdist_t"
-    assert len(data) == 4, f"expected 4 rows (no dupes / no missing), got {len(data)}"
-
-    nodeid_idx = column_names.index("nodeid")
-    status_idx = column_names.index("status")
-    worker_idx = column_names.index("worker_id")
-
-    by_nodeid = {row[nodeid_idx].rsplit("::", 1)[-1]: row for row in data}
-    assert set(by_nodeid) == {"test_a", "test_b", "test_c", "test_d"}
-    assert by_nodeid["test_a"][status_idx] == "passed"
-    assert by_nodeid["test_b"][status_idx] == "passed"
-    assert by_nodeid["test_c"][status_idx] == "failed"
-    assert by_nodeid["test_d"][status_idx] == "skipped"
-
-    worker_ids = {row[worker_idx] for row in data}
-    assert all(wid.startswith("gw") for wid in worker_ids), (
-        f"expected gw* worker ids from xdist, got {worker_ids}"
-    )
-
-
-def test_worker_id_master_fallback():
-    class Report:
-        nodeid = "x"
-
-    assert _worker_id(Report()) == "master"
-
-
-def test_worker_id_from_xdist_gateway():
-    class Gateway:
-        id = "gw0"
-
-    class Node:
-        gateway = Gateway()
-
-    class Report:
-        node = Node()
-
-    assert _worker_id(Report()) == "gw0"
-
-
-@pytest.mark.parametrize(
-    "when,failed,skipped,expected",
-    [
-        # call phase: always recorded
-        ("call", False, False, True),
-        ("call", True, False, True),
-        ("call", False, True, True),
-        # setup phase: recorded only when failed (broken) or skipped
-        ("setup", False, False, False),  # passing setup → skipped
-        ("setup", True, False, True),  # broken setup
-        ("setup", False, True, True),  # @pytest.mark.skip detected in setup
-        # teardown phase: recorded only when failed
-        ("teardown", False, False, False),
-        ("teardown", True, False, True),
-        ("teardown", False, True, False),
-        # unrecognised phases never recorded
-        ("collect", False, False, False),
-        ("", False, False, False),
-    ],
-)
-def test_should_record_matrix(when, failed, skipped, expected):
-    report = SimpleNamespace(when=when, failed=failed, skipped=skipped)
-    assert _should_record(report) is expected
-
-
-def _fake_call_report(**overrides):
-    base = dict(
-        nodeid="tests/test_x.py::test_y",
-        when="call",
-        duration=0.05,
-        passed=True,
-        failed=False,
-        skipped=False,
-        outcome="passed",
-    )
-    base.update(overrides)
-    return SimpleNamespace(**base)
-
-
-def _full_allure_meta():
+def _full_allure_meta() -> dict[str, Any]:
     return {
         "labels": {"feature": ["Auth"], "tag": ["smoke"]},
         "links": [("issue", "https://x/1", "Bug 1")],
@@ -411,7 +50,7 @@ def _full_allure_meta():
     }
 
 
-def _full_context():
+def _full_context() -> dict[str, str]:
     return {
         "ci_provider": "github",
         "ci_run_id": "12345",
@@ -420,66 +59,302 @@ def _full_context():
     }
 
 
-def test_build_row_assembles_every_field():
+def test_plugin_activation_and_send_from_modes(
+    pytester: pytest.Pytester, fake_clients: list[FakeClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for provider in _CI_PROVIDERS:
+        monkeypatch.delenv(provider.sentinel, raising=False)
+
+    pytester.makepyfile("def test_one(): assert True")
+    assert pytester.runpytest_inprocess().ret == 0
+    assert fake_clients == []
+
+    assert pytester.runpytest_inprocess("--ch-url=localhost:8123", "--ch-send-from=ci").ret == 0
+    assert fake_clients == []
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    res = pytester.runpytest_inprocess(
+        "--ch-url=localhost:8123", "--ch-send-from=ci", "--ch-table=ci_only"
+    )
+    res.assert_outcomes(passed=1)
+    assert fake_clients[0].inserts[0][0] == "ci_only_v2"
+
+
+@pytest.mark.parametrize("mode", ["cli_never", "env_off"])
+def test_send_from_never_or_off_disables_plugin_with_pyproject_ch_url(
+    pytester: pytest.Pytester,
+    fake_clients: list[FakeClient],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    pytester.makefile(
+        ".toml",
+        pyproject='[tool.pytest.ini_options]\nch_url = "localhost:8123"\nch_table = "disabled_t"\n',
+    )
+    pytester.makepyfile("def test_one(): assert True")
+    args = ["--ch-send-from=never"] if mode == "cli_never" else []
+    if mode == "env_off":
+        monkeypatch.setenv("PYTEST_OBSERVER_CH_SEND_FROM", "OFF")
+    result = pytester.runpytest_inprocess(*args)
+    result.assert_outcomes(passed=1)
+    assert fake_clients == []
+
+
+@pytest.mark.parametrize(
+    "bad_arg",
+    [
+        "--ch-table=bad-table",
+        "--ch-table=suite_events",
+        "--ch-db=bad-db",
+        "--ch-url=http://user:pass@localhost:8123",
+        "--ch-send-from=sometimes",
+        "--ch-auto-migrate=maybe",
+        "--custom-events=maybe",
+        "--observer-batch-size=0",
+        "--observer-batch-bytes=-1",
+        "--observer-flush-interval=nan",
+        "--observer-flush-timeout=0",
+    ],
+)
+def test_invalid_options_rejected_in_pytest_configure(
+    pytester: pytest.Pytester, bad_arg: str
+) -> None:
+    pytester.makepyfile("def test_should_not_run(): assert False")
+    args = (
+        ["--ch-url=localhost:8123", bad_arg] if not bad_arg.startswith("--ch-url=") else [bad_arg]
+    )
+    result = pytester.runpytest_inprocess(*args)
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+
+
+@pytest.mark.parametrize(
+    ("when", "failed", "skipped", "expected"),
+    [
+        ("setup", False, False, True),
+        ("call", False, False, True),
+        ("teardown", False, False, True),
+        ("???", True, False, False),
+        ("other", False, False, False),
+    ],
+)
+def test_should_record_matrix(when: str, failed: bool, skipped: bool, expected: bool) -> None:
+    report = _fake_call_report(
+        when=when, failed=failed, skipped=skipped, passed=not (failed or skipped)
+    )
+    assert _should_record(report) is expected
+
+
+def test_worker_id_and_build_row_contracts() -> None:
+    assert _worker_id(_fake_call_report()) == "master"
+    assert _worker_id(_fake_call_report(worker_id="gw1")) == "gw1"
+    gw_report = _fake_call_report(node=SimpleNamespace(gateway=SimpleNamespace(id="gw2")))
+    assert _worker_id(gw_report) == "gw2"
+
     row = _build_row(
-        report=_fake_call_report(),
+        report=_fake_call_report(duration=1.25),
         run_id="run-1",
-        markers=["smoke", "slow"],
+        markers=["smoke"],
         allure_meta=_full_allure_meta(),
-        timing=(1000.500, 1000.575),
+        timing=(1700000000.0, 1700000001.5),
         context=_full_context(),
+        attempt=1,
+        execution_id="tests/test_x.py::test_y",
+        report_order=2,
     )
-
     assert row["run_id"] == "run-1"
-    assert row["nodeid"] == "tests/test_x.py::test_y"
-    assert row["status"] == "passed"
-    assert row["when_phase"] == "call"
-    assert row["duration"] == 0.05
-    assert row["markers"] == ["smoke", "slow"]
-    assert row["worker_id"] == "master"
-    assert row["started_at"] == 1000500
-    assert row["finished_at"] == 1000575
-    assert row["allure_severity"] == "critical"
+    assert row["attempt"] == 1
+    assert row["report_order"] == 2
+    assert row["report_kind"] == "phase"
+    assert row["started_at"] == 1700000000000
+    assert row["finished_at"] == 1700000001500
     assert row["allure_id"] == "TC-101"
-    assert row["allure_title"] == "User login"
-    assert row["allure_labels"] == {"feature": ["Auth"], "tag": ["smoke"]}
-    assert row["allure_links"] == [("issue", "https://x/1", "Bug 1")]
     assert row["ci_provider"] == "github"
-    assert row["git_commit"] == "deadbeef"
 
 
-def test_build_row_handles_missing_timing():
+def test_build_row_guards_invalid_timing_duration_and_surrogates() -> None:
     row = _build_row(
-        report=_fake_call_report(),
-        run_id="r",
-        markers=[],
-        allure_meta=_full_allure_meta(),
-        timing=(None, None),
-        context=_full_context(),
+        report=_fake_call_report(nodeid="test_\ud800.py::test_x", duration=-5.0),
+        run_id="run-1",
+        markers=["m_\ud800"],
+        allure_meta={"labels": {"k_\ud800": ["v_\ud800"]}, "links": [("t", "u", "n_\ud800")]},
+        timing=(200.0, 100.0),
+        context={"git_branch": "feat/\ud800"},
+        execution_id="gw0:test_\ud800.py::test_x",
     )
-    assert row["started_at"] == 0
-    assert row["finished_at"] == 0
+    assert row["duration"] == 0.0
+    assert row["started_at"] == 200000
+    assert row["finished_at"] == 200000
+    assert "\ud800" not in row["execution_id"]
+    assert "\ud800" not in row["nodeid"]
+    assert "\ud800" not in row["git_branch"]
+    assert "\ud800" not in row["markers"][0]
 
 
-def test_build_row_empty_allure_meta_keeps_field_shape():
-    empty_meta = {
-        "labels": {},
-        "links": [],
-        "title": "",
-        "severity": "",
-        "allure_id": "",
+def test_end_to_end_statuses_allure_diagnostics_events_and_junitxml_hygiene(
+    pytester: pytest.Pytester, fake_clients: list[FakeClient]
+) -> None:
+    pytester.makepyfile(
+        """
+        import pytest
+
+        @pytest.mark.smoke
+        def test_pass(record_event):
+            record_event("step", {"k": "v"})
+            assert True
+
+        def test_fail():
+            assert 1 == 2, "math broke"
+
+        @pytest.mark.skip(reason="not now")
+        def test_skip():
+            pass
+
+        @pytest.mark.xfail(reason="known bug")
+        def test_xfail():
+            assert False
+
+        @pytest.mark.xfail(reason="unexpectedly works")
+        def test_xpass():
+            assert True
+        """
+    )
+    xml_path = pytester.path / "junit.xml"
+    result = pytester.runpytest_inprocess(
+        "--ch-url=localhost:8123",
+        "--custom-events=true",
+        f"--junitxml={xml_path}",
+    )
+    result.assert_outcomes(passed=1, failed=1, skipped=1, xfailed=1, xpassed=1)
+
+    # JUnit XML must not contain internal _test_observer_* properties
+    tree = ET.parse(xml_path)
+    for prop in tree.findall(".//property"):
+        assert not prop.attrib.get("name", "").startswith("_test_observer_")
+
+    assert len(fake_clients) == 1
+    client = fake_clients[0]
+    res_inserts = [ins for ins in client.inserts if ins[0] == "pytest_results_v2"]
+    ev_inserts = [ins for ins in client.inserts if ins[0] == "pytest_results_events_v2"]
+    assert res_inserts and ev_inserts
+
+    cols = res_inserts[0][2]
+    rows = [dict(zip(cols, raw, strict=True)) for _, data, _ in res_inserts for raw in data]
+    by_test_call = {
+        r["nodeid"].split("::")[-1]: r
+        for r in rows
+        if r["when_phase"] == "call" or (r["when_phase"] == "setup" and r["status"] == "skipped")
     }
-    row = _build_row(
-        report=_fake_call_report(),
-        run_id="r",
-        markers=[],
-        allure_meta=empty_meta,
-        timing=(1.0, 2.0),
-        context={},
+    assert by_test_call["test_pass"]["status"] == "passed"
+    assert "smoke" in by_test_call["test_pass"]["markers"]
+    assert by_test_call["test_fail"]["status"] == "failed"
+    assert by_test_call["test_fail"]["error_type"] == "AssertionError"
+    assert "math broke" in by_test_call["test_fail"]["error_message"]
+    assert by_test_call["test_skip"]["status"] == "skipped"
+    assert by_test_call["test_xfail"]["status"] == "xfail"
+    assert by_test_call["test_xpass"]["status"] == "xpass"
+
+    ev_cols = ev_inserts[0][2]
+    ev_rows = [dict(zip(ev_cols, raw, strict=True)) for _, data, _ in ev_inserts for raw in data]
+    assert len(ev_rows) == 1
+    assert ev_rows[0]["event_name"] == "step"
+    assert ev_rows[0]["payload"] == {"k": "v"}
+
+
+def test_offline_run_spools_to_disk_and_prints_replay_hint(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reporter_module.ClickHouseReporter, "flush", lambda self, *a, **kw: False)
+    monkeypatch.setattr(
+        reporter_module.ClickHouseReporter, "flush_events", lambda self, *a, **kw: False
     )
-    assert row["allure_labels"] == {}
-    assert row["allure_links"] == []
-    assert row["allure_severity"] == ""
-    assert row["allure_title"] == ""
-    assert row["ci_provider"] == ""
-    assert row["git_commit"] == ""
+    pytester.makepyfile("def test_ok(): assert True")
+    spool = pytester.path / "spool"
+    result = pytester.runpytest_inprocess(
+        "--ch-url=localhost:8123",
+        f"--observer-buffer-dir={spool}",
+    )
+    result.assert_outcomes(passed=1)
+    stdout = result.stdout.str()
+    assert "observer: sent=0 pending=3 lost=0" in stdout
+    assert "Replay: pytest-test-observer-replay" in stdout
+    rows = read_spooled_rows(spool, kind="results")
+    assert len(rows) == 3
+
+
+def test_flush_failures_never_fail_pytest_run(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        reporter_module.clickhouse_connect,
+        "get_client",
+        lambda **kw: (_ for _ in ()).throw(RuntimeError("network down")),
+    )
+    pytester.makepyfile("def test_ok(): assert True")
+    result = pytester.runpytest_inprocess("--ch-url=localhost:8123", "-W", "error")
+    assert result.ret == 0
+    result.assert_outcomes(passed=1)
+
+
+def test_real_clock_immune_to_frozen_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(plugin_module.time, "time", lambda: 0.0)
+    now = plugin_module._now_utc()
+    assert isinstance(now, datetime)
+    assert now.tzinfo == timezone.utc
+    assert now.year >= 2020
+
+
+def test_pytest_unconfigure_closes_delivery_and_unregisters() -> None:
+    closed: list[float] = []
+    config = SimpleNamespace(
+        stash={},
+        pluginmanager=SimpleNamespace(
+            is_registered=lambda p: True,
+            unregister=lambda p: closed.append(-1.0),
+        ),
+    )
+    plugin = SimpleNamespace(delivery=SimpleNamespace(close=lambda t: closed.append(t)))
+    config.stash[_PLUGIN_STASH_KEY] = plugin
+    pytest_unconfigure(config)  # type: ignore[arg-type]
+    assert closed == [0, -1.0]
+    assert _PLUGIN_STASH_KEY not in config.stash
+
+
+def test_rerun_advances_attempt_counter() -> None:
+    config = SimpleNamespace(
+        option=SimpleNamespace(dist=None), pluginmanager=SimpleNamespace(hasplugin=lambda _: False)
+    )
+    opts = {
+        "ch_url": "localhost:8123",
+        "ch_user": "default",
+        "ch_password": "",
+        "ch_db": "default",
+        "ch_table": "t",
+        "ch_auto_migrate": "true",
+        "custom_events": "false",
+        "observer_batch_size": "500",
+        "observer_batch_bytes": "8388608",
+        "observer_flush_interval": "5",
+        "observer_flush_timeout": "10",
+        "observer_buffer_dir": None,
+    }
+    plugin = ObserverPlugin(config, opts)  # type: ignore[arg-type]
+    captured: list[dict[str, Any]] = []
+    plugin._submit = lambda kind, row: captured.append(row)  # type: ignore[method-assign]
+
+    for when, outcome in (
+        ("setup", "passed"),
+        ("call", "failed"),
+        ("teardown", "passed"),
+        ("setup", "passed"),
+        ("call", "passed"),
+        ("teardown", "passed"),
+    ):
+        plugin.pytest_runtest_logreport(
+            _fake_call_report(
+                when=when,
+                outcome=outcome,
+                passed=outcome == "passed",
+                failed=outcome == "failed",
+            )
+        )
+    assert [r["attempt"] for r in captured] == [0, 0, 0, 1, 1, 1]

@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "release-*" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,7 +23,7 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: make install
+        run: uv sync --locked
 
       - name: Check code formatting
         run: uv run ruff format --check .
@@ -33,6 +34,11 @@ jobs:
       - name: Type check
         run: make typecheck
 
+      - name: Audit locked runtime dependencies
+        run: |
+          uv export --locked --no-dev --all-extras --no-emit-project --no-hashes -o /tmp/observer-runtime-requirements.txt
+          uv run --frozen pip-audit --disable-pip --no-deps -r /tmp/observer-runtime-requirements.txt
+
   test:
     name: Tests & Coverage (Python ${{ matrix.python }})
     needs: lint
@@ -40,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -52,77 +58,110 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Install dependencies
-        run: make install
+        run: uv sync --locked
 
       - name: Run tests with coverage
         run: make coverage
 
-  smoke:
-    name: Smoke Tests (ClickHouse)
+  integration:
+    name: ClickHouse delivery contracts
     needs: test
     runs-on: ubuntu-latest
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8
+        env:
+          CLICKHOUSE_PASSWORD: clickhouse
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "wget --quiet --tries=1 --spider http://localhost:8123/ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
     env:
-      CH_PASSWORD: clickhouse
+      PYTEST_OBSERVER_INTEGRATION_URL: localhost:8123
+      PYTEST_OBSERVER_INTEGRATION_PASSWORD: clickhouse
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-
-      - name: Start ClickHouse Container
+      - run: uv sync --locked
+      - name: Assert real delivery, deduplication and lifecycle behavior
+        run: uv run pytest tests/ -v
+      - name: Verify load counts with single-process and xdist
+        env:
+          LOADTEST_COUNT: "100"
+          LOADTEST_XDIST_WORKERS: "2"
+          LOADTEST_CH_URL: localhost:8123
+          PYTEST_OBSERVER_CH_PASSWORD: clickhouse
+          PYTEST_OBSERVER_BUFFER_DIR: /tmp/observer-loadtest-spool
+        run: uv run python loadtest/run_loadtest.py
+      - name: Build wheel
+        run: uv build
+      - name: Verify wheel autoload without Allure
+        shell: bash
         run: |
-          docker run -d \
-            --name pytest-test-observer-clickhouse \
-            -p 8123:8123 \
-            -p 9000:9000 \
-            -e CLICKHOUSE_PASSWORD=$CH_PASSWORD \
-            clickhouse/clickhouse-server:latest
+          uv venv /tmp/observer-wheel
+          uv pip install --python /tmp/observer-wheel/bin/python dist/*.whl
+          mkdir /tmp/observer-wheel-tests
+          cat > /tmp/observer-wheel-tests/test_installed.py <<'PYTEST'
+          def test_installed(record_event):
+              record_event("wheel", {"source": "installed"})
+          PYTEST
+          cd /tmp/observer-wheel-tests
+          /tmp/observer-wheel/bin/python -m pytest --help | grep -- '--observer-batch-size'
+          /tmp/observer-wheel/bin/pytest-test-observer-replay --dry-run
+          /tmp/observer-wheel/bin/python -m pytest -q --custom-events=true \
+            --ch-url=localhost:8123 --ch-password=clickhouse --ch-table=observer_wheel_ci \
+            --observer-buffer-dir=spool --observer-flush-timeout=30
+          /tmp/observer-wheel/bin/python - <<'PYTHON'
+          import importlib.util
+          from pathlib import Path
+          import clickhouse_connect
+          assert importlib.util.find_spec("allure") is None
+          client = clickhouse_connect.get_client(host="localhost", port=8123, password="clickhouse")
+          assert client.query("SELECT count() FROM observer_wheel_ci_current").result_rows == [(3,)]
+          assert client.query("SELECT status, attempt FROM observer_wheel_ci_current WHERE when_phase = 'call'").result_rows == [("passed", 0)]
+          assert client.query("SELECT count() FROM observer_wheel_ci_events_current").result_rows == [(1,)]
+          assert not list(Path("spool").rglob("*.jsonl"))
+          client.close()
+          PYTHON
 
-          timeout 30 bash -c 'until curl -s http://localhost:8123; do sleep 1; done'
-
-      - name: Install dependencies
-        run: make install
-
-      - name: Run smoke tests
-        run: make smoke CH_PASSWORD=$CH_PASSWORD
-
-  smoke-replay:
-    name: Smoke Replay Tests (ClickHouse)
-    needs: test
+  minimum-dependencies:
+    name: Python 3.10 and dependency lower bounds
+    needs: lint
     runs-on: ubuntu-latest
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8
+        env:
+          CLICKHOUSE_PASSWORD: clickhouse
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "wget --quiet --tries=1 --spider http://localhost:8123/ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
     env:
-      CH_PASSWORD: clickhouse
+      PYTEST_OBSERVER_INTEGRATION_URL: localhost:8123
+      PYTEST_OBSERVER_INTEGRATION_PASSWORD: clickhouse
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-
-      - name: Install dependencies
-        run: make install
-
-      - name: Run smoke tests
-        run: uv run pytest tests/ --ch-url=localhost:8123 --ch-table=smoke --ch-password=$CH_PASSWORD -v
-
-      - name: Start ClickHouse Container
+          python-version: "3.10"
+      - name: Install minimum runtime and compatible integration plugins
         run: |
-          docker run -d \
-            --name pytest-test-observer-clickhouse \
-            -p 8123:8123 \
-            -p 9000:9000 \
-            -e CLICKHOUSE_PASSWORD=$CH_PASSWORD \
-            clickhouse/clickhouse-server:latest
-
-          timeout 30 bash -c 'until curl -s http://localhost:8123; do sleep 1; done'
-
-      - name: Replaying
-        run: |
-          uv run python -m pytest_test_observer.replay --ch-url=localhost:8123 --ch-table=smoke --ch-password=$CH_PASSWORD
-
-          docker exec pytest-test-observer-clickhouse clickhouse-client \
-            --password "$CH_PASSWORD" \
-            -q "SELECT nodeid, status, ci_provider, ci_run_id, git_branch FROM default.smoke ORDER BY started_at LIMIT 10 FORMAT PrettyCompact"
+          uv venv /tmp/observer-minimum --python 3.10
+          uv pip install --python /tmp/observer-minimum/bin/python . \
+            'pytest==7.0.0' 'clickhouse-connect==0.15.1' \
+            'pytest-xdist==3.0.2' 'pytest-rerunfailures==12.0' \
+            'allure-pytest==2.13.5' 'pytest-asyncio==0.23.0'
+      - name: Verify real storage, lifecycle, retries and warning policy
+        run: /tmp/observer-minimum/bin/python -m pytest -q tests/

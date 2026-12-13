@@ -1,19 +1,18 @@
 [project]
 name = "pytest-test-observer"
-version = "0.2.0"
+version = "0.3.0"
 description = "A pytest plugin for observing test execution events."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
     { name = "Dmitrii Shakhov", email = "sourx.rus@gmail.com" }
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -24,11 +23,20 @@ classifiers = [
 ]
 dependencies = [
     "pytest>=7.0",
-    "clickhouse-connect>=0.6.0",
+    "clickhouse-connect>=0.15.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/shakhov-dmitrii/pytest-test-observer"
+Repository = "https://github.com/shakhov-dmitrii/pytest-test-observer"
+Issues = "https://github.com/shakhov-dmitrii/pytest-test-observer/issues"
+Changelog = "https://github.com/shakhov-dmitrii/pytest-test-observer/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 allure = ["allure-pytest>=2.13"]
+
+[project.scripts]
+pytest-test-observer-replay = "pytest_test_observer.replay:main"
 
 [project.entry-points.pytest11]
 test_observer = "pytest_test_observer.plugin"
@@ -37,16 +45,25 @@ test_observer = "pytest_test_observer.plugin"
 requires = ["uv_build>=0.10.9,<0.11.0"]
 build-backend = "uv_build"
 
+[tool.uv]
+constraint-dependencies = [
+    "urllib3>=2.8.0",
+    "certifi>=2026.10.19",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=7.0",
     "allure-pytest>=2.13",
     "pytest-xdist>=3.0",
+    "pytest-rerunfailures>=12",
     "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
+    "coverage[toml]>=7.10.6",
     "ruff>=0.6",
     "mypy>=1.11",
     "pre-commit>=4.3.0",
+    "pip-audit>=2.10.1",
 ]
 
 [tool.pytest.ini_options]
@@ -57,7 +74,9 @@ filterwarnings = [
 
 [tool.coverage.run]
 branch = true
-source = ["src/pytest_test_observer"]
+source = ["pytest_test_observer"]
+parallel = true
+patch = ["subprocess"]
 omit = []
 
 [tool.coverage.report]
@@ -78,8 +97,8 @@ directory = "htmlcov"
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
-extend-exclude = [".venv", "dist", "build"]
+target-version = "py310"
+extend-exclude = [".venv", "**/.venv", "dist", "build"]
 
 [tool.ruff.lint]
 select = [
@@ -104,9 +123,9 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.mypy]
-# Analysis target — the package still runs on 3.9, but mypy itself needs >=3.10.
+# Runtime and static analysis share the supported minimum Python version.
 python_version = "3.10"
-files = ["src"]
+files = ["src", "tests", "loadtest"]
 # clickhouse_connect / allure ship no type stubs; don't fail on their imports.
 ignore_missing_imports = true
 warn_unused_ignores = true
