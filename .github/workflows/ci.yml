@@ -61,7 +61,28 @@ jobs:
         run: uv sync --locked
 
       - name: Run tests with coverage
-        run: make coverage
+        shell: bash
+        env:
+          DEMO_CH_URL: ${{ secrets.DEMO_CH_URL }}
+          DEMO_CH_USER: ${{ secrets.DEMO_CH_USER || 'default' }}
+          DEMO_CH_DB: ${{ secrets.DEMO_CH_DB || 'default' }}
+          PYTEST_OBSERVER_CH_PASSWORD: ${{ secrets.DEMO_CH_PASSWORD }}
+        run: |
+          uv run coverage erase
+          if [ -n "$DEMO_CH_URL" ]; then
+            # Pass --ch-url via CLI (not PYTEST_OBSERVER_CH_URL env) so inner
+            # pytester subprocesses inside tests/ stay isolated from ClickHouse Cloud.
+            uv run coverage run -m pytest -q \
+              --ch-url="$DEMO_CH_URL" \
+              --ch-user="$DEMO_CH_USER" \
+              --ch-db="$DEMO_CH_DB" \
+              --ch-table=pytest_results \
+              --observer-flush-timeout=30
+          else
+            uv run coverage run -m pytest -q
+          fi
+          uv run coverage combine
+          uv run coverage report
 
   integration:
     name: ClickHouse delivery contracts
