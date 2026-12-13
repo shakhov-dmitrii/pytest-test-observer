@@ -1,0 +1,130 @@
+name: Demo Stats
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Number of example suite runs to generate (1-5)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-stats
+  cancel-in-progress: false
+
+jobs:
+  generate-demo-stats:
+    name: Generate live ClickHouse demo stats
+    if: github.repository == 'shakhov-dmitrii/pytest-test-observer'
+    runs-on: ubuntu-latest
+    env:
+      DEMO_CH_URL: ${{ secrets.DEMO_CH_URL }}
+      DEMO_CH_USER: ${{ secrets.DEMO_CH_USER || 'default' }}
+      DEMO_CH_DB: ${{ secrets.DEMO_CH_DB || 'default' }}
+      PYTEST_OBSERVER_CH_PASSWORD: ${{ secrets.DEMO_CH_PASSWORD }}
+      SPOOL_DIR: ${{ runner.temp }}/observer-demo-spool
+    steps:
+      - name: Check ClickHouse demo secrets
+        id: check
+        shell: bash
+        run: |
+          if [ -z "$DEMO_CH_URL" ]; then
+            echo "::notice::DEMO_CH_URL secret is not configured; skipping live demo stats generation."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        if: steps.check.outputs.configured == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          uv sync --locked
+          (cd examples/basic && uv sync --locked)
+          (cd examples/xdist && uv sync --locked)
+
+      - name: Run examples/basic and examples/xdist
+        if: steps.check.outputs.configured == 'true'
+        shell: bash
+        env:
+          RUNS: ${{ inputs.runs || '1' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$SPOOL_DIR"
+
+          run_example() {
+            local dir="$1"
+            local table="$2"
+            local spool="$3"
+            local rc=0
+            (
+              cd "$dir"
+              uv run pytest -v \
+                --custom-events=true \
+                --ch-url="$DEMO_CH_URL" \
+                --ch-user="$DEMO_CH_USER" \
+                --ch-db="$DEMO_CH_DB" \
+                --ch-table="$table" \
+                --observer-flush-timeout=30 \
+                --observer-buffer-dir="$spool"
+            ) || rc=$?
+            # Exit code 0 (all passed) and 1 (expected demo/flaky failures) are normal;
+            # exit codes >= 2 indicate collection, usage, or internal errors.
+            if [ "$rc" -ge 2 ]; then
+              echo "::error::${dir} failed with pytest exit code ${rc}"
+              exit "$rc"
+            fi
+          }
+
+          for i in $(seq 1 "$RUNS"); do
+            echo "=== Demo run ${i}/${RUNS}: examples/basic ==="
+            run_example "examples/basic" "example_results" "$SPOOL_DIR/basic-${i}"
+
+            echo "=== Demo run ${i}/${RUNS}: examples/xdist ==="
+            run_example "examples/xdist" "xdist_example_results" "$SPOOL_DIR/xdist-${i}"
+          done
+
+      - name: Run plugin test suite
+        if: steps.check.outputs.configured == 'true'
+        shell: bash
+        run: |
+          # Pass connection options via CLI flags (not PYTEST_OBSERVER_CH_URL env)
+          # so inner pytester subprocesses inside tests/ stay isolated from ClickHouse Cloud.
+          uv run pytest tests/ -q \
+            --ch-url="$DEMO_CH_URL" \
+            --ch-user="$DEMO_CH_USER" \
+            --ch-db="$DEMO_CH_DB" \
+            --ch-table=pytest_results \
+            --observer-flush-timeout=30 \
+            --observer-buffer-dir="$SPOOL_DIR/plugin"
+
+      - name: Upload spooled batches on delivery failure
+        if: always() && steps.check.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: observer-demo-spool
+          path: ${{ env.SPOOL_DIR }}
+          if-no-files-found: ignore
