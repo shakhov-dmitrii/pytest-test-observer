@@ -2,7 +2,8 @@ name: Demo Stats
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    # 4 times/day at an off-minute (:15 UTC) to avoid GitHub's top-of-hour drop/queue.
+    - cron: "15 0,6,12,18 * * *"
   push:
     branches: ["main"]
   workflow_dispatch:
